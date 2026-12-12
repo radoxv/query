@@ -92,12 +92,8 @@ ext-probe: vmod-shim
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/ext_lsan"
 
 lint:
-	@test -n '$(VLINT)' || { echo 'vlint not found in PATH' >&2; exit 2; }
 	'$(VLINT)' check-config --config vlint.toml .
-	@rc=0; \
-	out=$$('$(VLINT)' --config vlint.toml . 2>&1) || rc=$$?; \
-	if [ -n "$$out" ]; then echo "$$out"; fi; \
-	if [ "$$rc" -ne 0 ] || echo "$$out" | grep -qE 'warning:|warn\[|VL[0-9]{3}'; then exit 1; fi
+	'$(VLINT)' --config vlint.toml --fail-on-warn --check-suppressions .
 
 check-imports:
 	python3 tools/check_imports.py
