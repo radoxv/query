@@ -13,3 +13,8 @@ ignore = [
   "examples/**", "tools/**", "scripts/**", "ci/**", "bridges/**", "drift_tests/**", ".github/**",
   "docs/**",
 ]
+
+[approval]
+ref = "dr1:9f96c0696f93"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:16:36Z

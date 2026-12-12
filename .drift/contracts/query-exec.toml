@@ -141,3 +141,9 @@ then.int_secondary = 72018
 then.int_tertiary = 72020
 then.bool_output = true
 then.items = [25, 30]
+
+[approval]
+behavior_ref = "dr2b:e78b314281f0"
+assurance_ref = "dr2a:f47c28c744a8"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:16:37Z

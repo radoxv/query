@@ -118,3 +118,9 @@ then.ok = false
 then.error_code = "72001"
 then.category = "invalid_input"
 then.int_output = 72002
+
+[approval]
+behavior_ref = "dr2b:15c38f32f870"
+assurance_ref = "dr2a:6dc938e6ed1a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:16:37Z
