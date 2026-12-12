@@ -1,0 +1,143 @@
+drift = "0.3"
+id = "query-exec"
+intent = "Verify bounded-batch vectorized BatchCursor execution with clean EOS, err_closed, Sort/Limit ordering, cooperative base.context cancellation and deadline expiration, end-to-end optimizer equivalence including COUNT(*) and short-circuit fallible barriers, SipHash-2-4 hash aggregation with NULL and signed-zero normalization plus exact 128-bit associative AggState.merge, 6-kind hash join with duplicate multiplicity and NullMatchPolicy, controlled CRC32C spill enforcement/corruption/trailing-bytes/cleanup, flow.Channel streaming bridges across all send/close outcomes, and typed PlanDescriptor ExternalEngineRef Arrow delegation in query."
+
+[use]
+profile = "query-api@1"
+
+[scope]
+surface = "query.exec"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = [
+  "exec.v", "aggregate.v", "join.v", "spill.v", "flow_bridge.v", "adapter.v", "query_exec_test.v",
+  "query_exec_laws_test.v",
+]
+
+[cases.cursor-bounded-batches-eos-closed-sort-limit]
+at = ["unit"]
+writes = []
+when.operation = "cursor_bounded_sort_limit"
+when.int_limit = 3
+when.samples = [30, 10, 50, 20, 40, 60, 70]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 72017
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "50,40,30"
+then.items = [3, 3, 1]
+
+[cases.exec-cooperative-context-cancel-and-deadline]
+at = ["unit"]
+writes = []
+when.operation = "exec_context_cancel_deadline"
+then.ok = false
+then.error_code = "72011"
+then.category = "canceled"
+then.int_output = 72012
+then.int_secondary = 72013
+
+[cases.exec-optimizer-equivalence-and-short-circuit-barriers]
+at = ["unit"]
+writes = []
+when.operation = "exec_optimizer_equivalence"
+when.samples = [0, 2, 5, 10]
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 2
+then.bool_output = true
+then.bool_secondary = true
+then.items = [2, 5]
+
+[cases.hash-aggregate-group-by-null-and-signed-zero]
+at = ["unit"]
+writes = []
+when.operation = "hash_aggregate_null_signed_zero"
+when.samples = [10, 20, 30, 40, 50, 60]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 90
+then.int_tertiary = 1
+then.bool_output = true
+then.text_output = "NULL:2:90,1:3:90,2:1:30"
+
+[cases.agg-state-associative-merge-including-extreme-i64]
+at = ["unit"]
+writes = []
+when.operation = "agg_state_associative"
+when.samples = [10, 20, 30, 40, 50, 60]
+then.ok = true
+then.error_code = ""
+then.int_output = 210
+then.int_secondary = 35
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.hash-join-kinds-multiplicity-and-null-match]
+at = ["unit"]
+writes = []
+when.operation = "hash_join_kinds_nulls"
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.bool_output = true
+then.text_output = "1-10,1-11,1-10,1-11"
+then.items = [4, 6, 6, 8, 2, 2]
+
+[cases.spill-forbid-and-max-spill-bytes-exceeded]
+at = ["unit"]
+writes = []
+when.operation = "spill_forbid_and_cap"
+when.int_limit = 64
+then.ok = false
+then.error_code = "72014"
+then.category = "limit_exceeded"
+then.int_output = 72007
+
+[cases.spill-codec-and-dir-roundtrip-corrupt-and-cleanup]
+at = ["unit"]
+writes = []
+when.operation = "spill_codec_dir_corrupt"
+when.int_arg = 20
+then.ok = true
+then.error_code = ""
+then.int_output = 12
+then.int_secondary = 72015
+then.int_tertiary = 72015
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.flow-channel-bridge-close-drop-and-fail-fast]
+at = ["unit"]
+writes = []
+when.operation = "flow_channel_bridge"
+when.int_limit = 2
+when.samples = [1, 2, 3, 4, 5]
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.int_secondary = 1
+then.int_tertiary = 1
+then.bool_output = true
+then.bool_secondary = true
+then.items = [1, 2, 3, 4, 5]
+
+[cases.external-engine-arrow-adapter-typed-plan-and-schema-check]
+at = ["unit"]
+writes = []
+when.operation = "external_engine_arrow"
+when.samples = [10, 25, 30]
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 72018
+then.int_tertiary = 72020
+then.bool_output = true
+then.items = [25, 30]

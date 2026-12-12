@@ -1,0 +1,136 @@
+drift = "0.3"
+id = "query-columnar"
+intent = "Verify equal-length Batch invariant, derived-schema projection ordering and slice survival across parent destruction, strict NULL vs 0 vs NaN and NULL vs empty string distinctions, immutable BytesColumn and BoolColumn views, Selection order-preserving compaction and collections.bitset interop, Dictionary encoding with index-bounds enforcement, zero-copy and copy Arrow C Data Interface export/import with per-root idempotent release and fail-closed ABI validation, single-lease budget rollback, and unset/zero-value rejection in query.columnar."
+
+[use]
+profile = "query-api@1"
+
+[scope]
+surface = "query.columnar"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["columnar/*.v", "columnar/*.h"]
+
+[cases.batch-equal-length-typed-and-slice-survival]
+at = ["unit"]
+writes = []
+when.operation = "batch_equal_length_slice_project"
+when.samples = [10, 20, 30]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 72105
+then.int_tertiary = 72104
+then.bool_output = true
+then.text_output = "temp:1,id:2"
+then.items = [20, 30]
+
+[cases.column-null-zero-nan-bool-bytes]
+at = ["unit"]
+writes = []
+when.operation = "column_null_zero_nan_bool_bytes"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 1
+then.int_tertiary = 72106
+then.bool_output = true
+then.bool_secondary = true
+then.items = [0, 1, 2]
+
+[cases.string-column-null-vs-empty-and-utf8]
+at = ["unit"]
+writes = []
+when.operation = "string_null_empty_utf8"
+when.text_arg = "ok"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 1
+then.int_tertiary = 72107
+then.bool_output = true
+then.text_output = "ok"
+
+[cases.selection-compact-preserves-order]
+at = ["unit"]
+writes = []
+when.operation = "selection_compact_order"
+when.samples = [10, 20, 30, 40, 50]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 1
+then.int_tertiary = 72115
+then.bool_output = true
+then.items = [20, -1, 50]
+
+[cases.selection-bitset-roundtrip-and-intersect]
+at = ["unit"]
+writes = []
+when.operation = "selection_bitset_intersect"
+when.int_limit = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.items = [2, 4]
+
+[cases.dictionary-encode-decode-and-invalid-code]
+at = ["unit"]
+writes = []
+when.operation = "dictionary_encode_decode"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 1
+then.int_tertiary = 72111
+then.text_output = "b,,a,b,"
+
+[cases.arrow-zero-copy-export-adopt-and-copy]
+at = ["unit"]
+writes = []
+when.operation = "arrow_zero_copy_adopt_copy"
+when.samples = [10, 20, 30]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 3
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "a,,b"
+then.items = [10, 20, 30]
+
+[cases.arrow-invalid-abi-and-released-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "arrow_invalid_abi"
+then.ok = false
+then.error_code = "72112"
+then.category = "corrupt"
+then.int_output = 72113
+then.int_secondary = 72114
+then.bool_output = true
+
+[cases.batch-budget-rollback-and-single-lease-lifecycle]
+at = ["unit"]
+writes = []
+when.operation = "batch_budget_single_lease"
+when.int_limit = 32
+then.ok = false
+then.error_code = "72109"
+then.category = "limit_exceeded"
+then.int_output = 0
+then.int_secondary = 0
+then.bool_output = true
+
+[cases.columnar-unset-policy-and-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "columnar_unset_zero"
+then.ok = false
+then.error_code = "72101"
+then.category = "invalid_input"
+then.int_output = 72102

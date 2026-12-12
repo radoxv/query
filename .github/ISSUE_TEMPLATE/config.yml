@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private Security Vulnerability Report
+    url: 'https://github.com/radoxv/query/security/advisories/new'
+    about: Report suspected security vulnerabilities privately.
+  - name: Documentation & Support Guide
+    url: 'https://github.com/radoxv/.github/blob/main/SUPPORT.md'
+    about: See the organization support guide and where to ask for help.
+  - name: Sponsor
+    url: https://github.com/sponsors/rad-ox
+    about: Support project maintenance.

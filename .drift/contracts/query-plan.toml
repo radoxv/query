@@ -1,0 +1,120 @@
+drift = "0.3"
+id = "query-plan"
+intent = "Verify Kleene 3-valued null expression evaluation, explicit NaN comparison policies, checked integer overflow and division-by-zero rejection, static schema typing and arena-scoped ExprId/ScalarKind.unset rejection, error-atomic logical Plan construction with sequential derived-schema field IDs and canonical explain(), separated Optimizer predicate/projection pushdown, short-circuit filter fusion, constant folding, COUNT(*) cardinality preservation, outer-join/limit/having/fallible safety barriers, PlanSemantics join parity, Sort/Limit validation, and unset/zero-value rejection in query."
+
+[use]
+profile = "query-api@1"
+
+[scope]
+surface = "query.plan"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["query.v", "expr.v", "plan.v", "optimizer.v", "query_plan_test.v", "query_plan_laws_test.v"]
+
+[cases.expr-kleene-three-valued-null-logic]
+at = ["unit"]
+writes = []
+when.operation = "expr_kleene_logic"
+then.ok = true
+then.error_code = ""
+then.int_output = 22
+then.items = [0, 0, 0, 0, 1, 2, 0, 2, 2, 0, 1, 2, 1, 1, 1, 2, 1, 2, 1, 0, 2, 2]
+
+[cases.expr-nan-policies-and-checked-overflow]
+at = ["unit"]
+writes = []
+when.operation = "expr_nan_overflow_divzero"
+then.ok = true
+then.error_code = ""
+then.int_output = 72010
+then.int_secondary = 72008
+then.int_tertiary = 72009
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.expr-static-schema-type-mismatch-and-arena-id]
+at = ["unit"]
+writes = []
+when.operation = "expr_schema_type_arena"
+when.text_arg = "sensor"
+when.text_extra = "missing"
+then.ok = false
+then.error_code = "72004"
+then.category = "invalid_input"
+then.int_output = 72005
+then.int_secondary = 72003
+then.int_tertiary = 72003
+
+[cases.plan-error-atomic-derived-schema-and-explain]
+at = ["unit"]
+writes = []
+when.operation = "plan_atomic_derived_schema"
+then.ok = true
+then.error_code = ""
+then.int_output = 72005
+then.int_secondary = 3
+then.text_output = "temp:1,id:2"
+then.bool_output = true
+
+[cases.optimizer-predicate-pushdown-and-rewrite-counts]
+at = ["unit"]
+writes = []
+when.operation = "optimizer_predicate_pushdown"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+
+[cases.optimizer-projection-pushdown-fusion-folding-count-star]
+at = ["unit"]
+writes = []
+when.operation = "optimizer_fusion_folding_proj"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.int_tertiary = 2
+then.bool_output = true
+
+[cases.optimizer-safety-barriers-outer-join-limit-having-fallible]
+at = ["unit"]
+writes = []
+when.operation = "optimizer_safety_barriers"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 0
+then.int_tertiary = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.plan-join-semantics-mismatch-and-duplicate-column]
+at = ["unit"]
+writes = []
+when.operation = "plan_join_validation"
+then.ok = false
+then.error_code = "72001"
+then.category = "invalid_input"
+then.int_output = 72006
+
+[cases.plan-sort-and-limit-validation]
+at = ["unit"]
+writes = []
+when.operation = "plan_sort_limit_validation"
+then.ok = false
+then.error_code = "72001"
+then.category = "invalid_input"
+then.int_output = 72001
+then.int_secondary = 3
+
+[cases.plan-unset-policy-and-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "plan_unset_zero"
+then.ok = false
+then.error_code = "72001"
+then.category = "invalid_input"
+then.int_output = 72002

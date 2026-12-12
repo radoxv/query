@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a reproducible problem in the project.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, follow [SECURITY.md](https://github.com/radoxv/query/blob/main/.github/SECURITY.md)
+        and report privately. Remove credentials, private paths, and personal data from logs and fixtures.
+  - type: input
+    id: component
+    attributes:
+      label: Affected component
+      placeholder: Library API, example, or build tooling
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Project version or commit
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, architecture, and V version
+      placeholder: Linux x64; V 0.5.3 (include the revision from v version)
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Include the smallest self-contained input and exact command.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Include sanitized output or error codes.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true

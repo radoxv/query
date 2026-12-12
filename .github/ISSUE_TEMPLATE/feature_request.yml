@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a change with a concrete use case.
+title: "[Feature]: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and use case
+      description: Who needs this, what cannot be done today, and why does it matter?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Explain how it preserves zero external runtime dependencies and fails closed.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Include the native V/vlib option and the cost of doing nothing.
+    validations:
+      required: true

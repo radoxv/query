@@ -1,0 +1,1582 @@
+module columnar
+
+import base.errors
+import base.resources
+import codec.schema
+import collections.bitset
+import collections.hash
+import math
+import memory
+
+fn own_slot[T]() &T {
+	return unsafe { &T(vcalloc(int(sizeof(T)))) }
+}
+
+fn drop_slot[T](p &T) {
+	if p != unsafe { nil } {
+		unsafe { free(voidptr(p)) }
+	}
+}
+
+fn make_test_schema() !schema.Schema {
+	fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'id'
+			kind:        .i64_t
+			requirement: .required
+		},
+		schema.FieldSpec{
+			id:          2
+			name:        'temp'
+			kind:        .f32_t
+			requirement: .optional
+		},
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	return schema.new_schema('sensors', schema.SchemaVersion{ major: 1 }, fields, schema.SchemaLimits{
+		max_fields:     8
+		max_name_bytes: 32
+	})
+}
+
+fn test_zero_value_and_idempotent_destroy() {
+	mut c := Column[f64]{}
+	assert !c.is_valid()
+	assert c.len() == 0
+	if _, _ := c.at(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	c.destroy()
+	c.destroy()
+
+	mut bc := BoolColumn{}
+	assert !bc.is_valid()
+	bc.destroy()
+	bc.destroy()
+
+	mut sc := StringColumn{}
+	assert !sc.is_valid()
+	sc.destroy()
+	sc.destroy()
+
+	mut byc := BytesColumn{}
+	assert !byc.is_valid()
+	byc.destroy()
+	byc.destroy()
+
+	mut bb := BatchBuilder{}
+	if _ := bb.finish() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	bb.destroy()
+	bb.destroy()
+
+	mut b := Batch{}
+	assert !b.is_valid()
+	if _ := b.column[i64]('x') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	b.destroy()
+	b.destroy()
+
+	mut sel := Selection{}
+	assert !sel.is_valid()
+	sel.destroy()
+	sel.destroy()
+
+	mut sd := StringDictionary{}
+	assert !sd.is_valid()
+	sd.destroy()
+	sd.destroy()
+
+	mut id := IntDictionary{}
+	assert !id.is_valid()
+	id.destroy()
+	id.destroy()
+
+	mut exp := ArrowBatchExport{}
+	assert !exp.is_valid()
+	assert exp.is_released()
+	exp.release()
+	exp.destroy()
+}
+
+fn test_unset_configs_fail_closed() {
+	if _ := new_column[i64](ColumnConfig{ max_rows: 4, nan_policy: .unset }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := new_string_column(ColumnConfig{ max_rows: 4, max_data_bytes: 0, nan_policy: .allow_nan }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	mut s := make_test_schema() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		s.destroy()
+	}
+	if _ := new_batch_builder(&s, BatchConfig{ max_rows: 4, nan_policy: .unset }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	empty_sel := []int{}
+	defer {
+		unsafe { empty_sel.free() }
+	}
+	if _ := new_selection(empty_sel, 4, .unset) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+}
+
+fn test_numeric_columns_all_types_and_nan_null_zero() {
+	mut c_i8 := own_slot[Column[i8]]()
+	unsafe {
+		*c_i8 = new_column[i8](ColumnConfig{ max_rows: 2, nan_policy: .allow_nan }) or {
+			errors.destroy_error(err)
+			drop_slot(c_i8)
+			assert false
+			return
+		}
+	}
+	c_i8.append(i8(-12)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	assert c_i8.field_kind() == .i8_t
+	v_i8, ok_i8 := c_i8.at(0) or {
+		errors.destroy_error(err)
+		assert false
+		i8(0), false
+	}
+	assert ok_i8 && v_i8 == i8(-12)
+	c_i8.destroy()
+	drop_slot(c_i8)
+
+	mut c_u64 := own_slot[Column[u64]]()
+	unsafe {
+		*c_u64 = new_column[u64](ColumnConfig{ max_rows: 2, nan_policy: .allow_nan }) or {
+			errors.destroy_error(err)
+			drop_slot(c_u64)
+			assert false
+			return
+		}
+	}
+	c_u64.append(u64(42)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	assert c_u64.field_kind() == .u64_t
+	c_u64.destroy()
+	drop_slot(c_u64)
+
+	// f64: NULL != 0.0 != NaN under .allow_nan
+	mut cf := own_slot[Column[f64]]()
+	unsafe {
+		*cf = new_column[f64](ColumnConfig{
+			max_rows:   4
+			nan_policy: .allow_nan
+			nullable:   true
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(cf)
+			assert false
+			return
+		}
+	}
+	cf.append(0.0) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	cf.append(math.nan()) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	cf.append_null() or {
+		errors.destroy_error(err)
+		assert false
+	}
+	assert cf.len() == 3
+	assert cf.null_count() == 1
+	assert !(cf.is_null(0) or {
+		errors.destroy_error(err)
+		true
+	})
+	assert !(cf.is_null(1) or {
+		errors.destroy_error(err)
+		true
+	})
+	assert cf.is_null(2) or {
+		errors.destroy_error(err)
+		false
+	}
+	assert math.is_nan(cf.value(1) or { 0.0 })
+	assert cf.value(2) == none
+
+	vw := cf.as_view() or {
+		errors.destroy_error(err)
+		assert false
+		ColumnView[f64]{}
+	}
+	assert vw.alignment() == arrow_alignment
+	vv := vw.values_view() or {
+		errors.destroy_error(err)
+		assert false
+		memory.View[f64]{}
+	}
+	assert vv.alignment() == arrow_alignment
+
+	mut cf_clone := own_slot[Column[f64]]()
+	unsafe {
+		*cf_clone = cf.clone() or {
+			errors.destroy_error(err)
+			drop_slot(cf_clone)
+			assert false
+			return
+		}
+	}
+	assert cf_clone.len() == 3 && cf_clone.null_count() == 1
+	cf_clone.destroy()
+	drop_slot(cf_clone)
+
+	mut bs := own_slot[bitset.BitSet]()
+	unsafe {
+		*bs = cf.validity_bitset() or {
+			errors.destroy_error(err)
+			drop_slot(bs)
+			cf.destroy()
+			drop_slot(cf)
+			assert false
+			return
+		}
+	}
+	assert bs.count() == 2
+	bs.destroy()
+	drop_slot(bs)
+	cf.destroy()
+	drop_slot(cf)
+
+	// .reject_nan atomicity
+	mut cr := own_slot[Column[f64]]()
+	unsafe {
+		*cr = new_column[f64](ColumnConfig{
+			max_rows:   3
+			nan_policy: .reject_nan
+			nullable:   false
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(cr)
+			assert false
+			return
+		}
+	}
+	cr.append(1.5) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	if _ := cr.append(math.nan()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+	if _ := cr.append(math.inf(1)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+	if _ := cr.append_null() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_null_disallowed
+		errors.destroy_error(err)
+	}
+	assert cr.len() == 1 && cr.null_count() == 0
+	cr.destroy()
+	drop_slot(cr)
+}
+
+fn test_bool_string_and_bytes_columns() {
+	mut bc := own_slot[BoolColumn]()
+	unsafe {
+		*bc = new_bool_column(ColumnConfig{
+			max_rows:   4
+			nan_policy: .allow_nan
+			nullable:   true
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(bc)
+			assert false
+			return
+		}
+	}
+	bc.append(false) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bc.append(true) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bc.append_null() or {
+		errors.destroy_error(err)
+		assert false
+	}
+	assert bc.len() == 3 && bc.null_count() == 1
+	b0, ok0 := bc.at(0) or {
+		errors.destroy_error(err)
+		assert false
+		false, false
+	}
+	assert ok0 && !b0
+	b1, ok1 := bc.at(1) or {
+		errors.destroy_error(err)
+		assert false
+		false, false
+	}
+	assert ok1 && b1
+	_, ok2 := bc.at(2) or {
+		errors.destroy_error(err)
+		assert false
+		false, false
+	}
+	assert !ok2
+	bc.destroy()
+	drop_slot(bc)
+
+	mut sc := own_slot[StringColumn]()
+	unsafe {
+		*sc = new_string_column(ColumnConfig{
+			max_rows:       4
+			max_data_bytes: 64
+			nan_policy:     .allow_nan
+			nullable:       true
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(sc)
+			assert false
+			return
+		}
+	}
+	sc.append('') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	sc.append_null() or {
+		errors.destroy_error(err)
+		assert false
+	}
+	sc.append('ok') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	assert sc.len() == 3 && sc.null_count() == 1
+	mut ts0 := own_slot[TextSlice]()
+	mut tok0 := false
+	unsafe {
+		*ts0, tok0 = sc.at(0) or {
+			errors.destroy_error(err)
+			assert false
+			TextSlice{}, false
+		}
+	}
+	assert tok0 && ts0.len() == 0
+	drop_slot(ts0)
+	assert sc.is_null(1) or {
+		errors.destroy_error(err)
+		false
+	}
+	mut cloned_s := own_slot[string]()
+	mut ok_cs := false
+	unsafe {
+		*cloned_s, ok_cs = sc.clone_at(2) or {
+			errors.destroy_error(err)
+			assert false
+			'', false
+		}
+	}
+	assert ok_cs && *cloned_s == 'ok'
+	unsafe {
+		cloned_s.free()
+	}
+	drop_slot(cloned_s)
+
+	// Invalid UTF-8 rejected atomically
+	bad_ptr := unsafe { &u8(C.query_arrow_alloc_block(2)) }
+	unsafe {
+		bad_ptr[0] = 0xff
+		bad_ptr[1] = 0xfe
+	}
+	bad_str := unsafe { tos(bad_ptr, 2) }
+	if _ := sc.append(bad_str) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_utf8
+		errors.destroy_error(err)
+	}
+	unsafe { C.query_arrow_free(bad_ptr) }
+	assert sc.len() == 3
+	sc.destroy()
+	drop_slot(sc)
+
+	mut byc := own_slot[BytesColumn]()
+	unsafe {
+		*byc = new_bytes_column(ColumnConfig{
+			max_rows:       3
+			max_data_bytes: 32
+			nan_policy:     .allow_nan
+			nullable:       true
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(byc)
+			assert false
+			return
+		}
+	}
+	mut payload := own_slot[[]u8]()
+	unsafe {
+		*payload = []u8{len: 3, cap: 3}
+		(*payload)[0] = 1
+		(*payload)[1] = 2
+		(*payload)[2] = 3
+	}
+	byc.append(*payload) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	unsafe { payload.free() }
+	drop_slot(payload)
+	byc.append_null() or {
+		errors.destroy_error(err)
+		assert false
+	}
+	mut bv0 := own_slot[memory.View[u8]]()
+	mut bok0 := false
+	unsafe {
+		*bv0, bok0 = byc.at(0) or {
+			errors.destroy_error(err)
+			assert false
+			memory.View[u8]{}, false
+		}
+	}
+	assert bok0 && bv0.len() == 3
+	if b_elem := bv0.at(2) {
+		assert b_elem == u8(3)
+	} else {
+		errors.destroy_error(err)
+		assert false
+	}
+	drop_slot(bv0)
+	byc.destroy()
+	drop_slot(byc)
+}
+
+fn test_batch_equal_length_slice_project_and_survival() {
+	mut s := make_test_schema() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		s.destroy()
+	}
+	mut bb := new_batch_builder(&s, BatchConfig{
+		max_rows:         4
+		max_string_bytes: 64
+		nan_policy:       .allow_nan
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		bb.destroy()
+	}
+	bb.append_i64(0, 10) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_i64(0, 20) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_i64(0, 30) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_f32(1, f32(1.5)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_f32(1, f32(2.5)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	// Ragged finish() must fail without mutating bb
+	if _ := bb.finish() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_length_mismatch
+		errors.destroy_error(err)
+	}
+	bb.append_null(1) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	mut batch := bb.finish() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert batch.row_count() == 3 && batch.column_count() == 2
+
+	if _ := batch.column[i32]('temp') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_type_mismatch
+		errors.destroy_error(err)
+	}
+
+	mut sl := batch.slice(1, 2) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		sl.destroy()
+	}
+	proj_names := ['temp', 'id']
+	defer {
+		unsafe { (&array(&proj_names)).free() }
+	}
+	mut proj := sl.project(proj_names) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		proj.destroy()
+	}
+
+	// Destroy parent batch before reading slice and project!
+	batch.destroy()
+
+	f0 := proj.field_at(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	f1 := proj.field_at(1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert f0.name == 'temp' && f0.id == 1
+	assert f1.name == 'id' && f1.id == 2
+
+	id_col := proj.column[i64]('id') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert id_col.len() == 2
+	v0, ok0 := id_col.at(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	v1, ok1 := id_col.at(1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert ok0 && v0 == 20 && ok1 && v1 == 30
+}
+
+fn test_selection_compact_and_bitset_roundtrip() {
+	mut s := own_slot[schema.Schema]()
+	unsafe {
+		*s = make_test_schema() or {
+			errors.destroy_error(err)
+			drop_slot(s)
+			assert false
+			return
+		}
+	}
+	mut bb := own_slot[BatchBuilder]()
+	unsafe {
+		*bb = new_batch_builder(s, BatchConfig{
+			max_rows:   8
+			nan_policy: .allow_nan
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(bb)
+			s.destroy()
+			drop_slot(s)
+			assert false
+			return
+		}
+	}
+	s.destroy()
+	drop_slot(s)
+	samples := [i64(10), 20, 30, 40, 50]
+	for i, v in samples {
+		bb.append_i64(0, v) or {
+			errors.destroy_error(err)
+			assert false
+		}
+		if i == 3 {
+			bb.append_null(1) or {
+				errors.destroy_error(err)
+				assert false
+			}
+		} else {
+			bb.append_f32(1, f32(i)) or {
+				errors.destroy_error(err)
+				assert false
+			}
+		}
+	}
+	unsafe { samples.free() }
+	mut batch := own_slot[Batch]()
+	unsafe {
+		*batch = bb.finish() or {
+			errors.destroy_error(err)
+			drop_slot(batch)
+			bb.destroy()
+			drop_slot(bb)
+			assert false
+			return
+		}
+	}
+	bb.destroy()
+	drop_slot(bb)
+
+	unsorted := [3, 1]
+	if _ := new_selection(unsorted, 5, .preserve_order) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_selection
+		errors.destroy_error(err)
+	}
+	unsafe { unsorted.free() }
+
+	sel_idx := [1, 3, 4]
+	mut sel := own_slot[Selection]()
+	unsafe {
+		*sel = new_selection(sel_idx, 5, .preserve_order) or {
+			errors.destroy_error(err)
+			drop_slot(sel)
+			assert false
+			return
+		}
+	}
+	unsafe { sel_idx.free() }
+	mut compacted := own_slot[Batch]()
+	unsafe {
+		*compacted = sel.compact(batch, .preserve_order) or {
+			errors.destroy_error(err)
+			drop_slot(compacted)
+			assert false
+			return
+		}
+	}
+	sel.destroy()
+	drop_slot(sel)
+	batch.destroy()
+	drop_slot(batch)
+	assert compacted.row_count() == 3
+	tc := compacted.column[f32]('temp') or {
+		errors.destroy_error(err)
+		assert false
+		ColumnView[f32]{}
+	}
+	assert tc.is_null(1) or {
+		errors.destroy_error(err)
+		false
+	}
+	compacted.destroy()
+	drop_slot(compacted)
+
+	idx_a := [0, 2, 4]
+	idx_b := [2, 3, 4]
+	mut sa := own_slot[Selection]()
+	unsafe {
+		*sa = new_selection(idx_a, 5, .preserve_order) or {
+			errors.destroy_error(err)
+			drop_slot(sa)
+			assert false
+			return
+		}
+	}
+	mut bs := own_slot[bitset.BitSet]()
+	unsafe {
+		*bs = sa.to_bitset() or {
+			errors.destroy_error(err)
+			drop_slot(bs)
+			sa.destroy()
+			drop_slot(sa)
+			assert false
+			return
+		}
+	}
+	sa.destroy()
+	drop_slot(sa)
+	mut sa2 := own_slot[Selection]()
+	unsafe {
+		*sa2 = selection_from_bitset(bs) or {
+			errors.destroy_error(err)
+			drop_slot(sa2)
+			assert false
+			return
+		}
+	}
+	bs.destroy()
+	drop_slot(bs)
+	mut sb := own_slot[Selection]()
+	unsafe {
+		*sb = new_selection(idx_b, 5, .preserve_order) or {
+			errors.destroy_error(err)
+			drop_slot(sb)
+			assert false
+			return
+		}
+	}
+	unsafe {
+		idx_a.free()
+		idx_b.free()
+	}
+	mut inter := own_slot[Selection]()
+	unsafe {
+		*inter = sa2.intersect(sb) or {
+			errors.destroy_error(err)
+			drop_slot(inter)
+			assert false
+			return
+		}
+	}
+	sa2.destroy()
+	drop_slot(sa2)
+	sb.destroy()
+	drop_slot(sb)
+	assert inter.len() == 2 && inter.is_ordered()
+	assert (inter.at(0) or { -1 }) == 2 && (inter.at(1) or { -1 }) == 4
+	inter.destroy()
+	drop_slot(inter)
+}
+
+fn test_dictionaries_string_and_i64() {
+	mut sc := own_slot[StringColumn]()
+	unsafe {
+		*sc = new_string_column(ColumnConfig{
+			max_rows:       8
+			max_data_bytes: 64
+			nan_policy:     .allow_nan
+			nullable:       true
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(sc)
+			assert false
+			return
+		}
+	}
+	sc.append('b') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	sc.append_null() or {
+		errors.destroy_error(err)
+		assert false
+	}
+	sc.append('a') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	sc.append('b') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	sc.append('') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	sv := sc.as_view() or {
+		errors.destroy_error(err)
+		sc.destroy()
+		drop_slot(sc)
+		assert false
+		return
+	}
+	cfg := DictConfig{
+		max_entries:    8
+		max_rows:       8
+		max_dict_bytes: 64
+		seed:           hash.HashSeed{
+			k0: 1
+			k1: 2
+		}
+	}
+	mut sd := own_slot[StringDictionary]()
+	unsafe {
+		*sd = encode_string_column(sv, cfg) or {
+			errors.destroy_error(err)
+			drop_slot(sd)
+			sc.destroy()
+			drop_slot(sc)
+			assert false
+			return
+		}
+	}
+	sc.destroy()
+	drop_slot(sc)
+	assert sd.dict_len() == 3 && sd.null_count() == 1 && sd.len() == 5
+	mut decoded := own_slot[StringColumn]()
+	unsafe {
+		*decoded = sd.decode() or {
+			errors.destroy_error(err)
+			drop_slot(decoded)
+			sd.destroy()
+			drop_slot(sd)
+			assert false
+			return
+		}
+	}
+	sd.destroy()
+	drop_slot(sd)
+	assert decoded.len() == 5 && decoded.null_count() == 1
+	assert decoded.equals_at(0, 'b') or { false }
+	assert decoded.is_null(1) or { false }
+	assert decoded.equals_at(4, '') or { false }
+	decoded.destroy()
+	drop_slot(decoded)
+
+	dv := ['x', 'y']
+	bad_codes := [i32(0), 9]
+	defer {
+		unsafe {
+			(&array(&dv)).free()
+			bad_codes.free()
+		}
+	}
+	if _ := string_dict_from_parts(dv, bad_codes, unsafe { nil }, cfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_dictionary
+		errors.destroy_error(err)
+	}
+
+	// IntDictionary
+	mut ic := own_slot[Column[i64]]()
+	unsafe {
+		*ic = new_column[i64](ColumnConfig{
+			max_rows:   4
+			nan_policy: .allow_nan
+			nullable:   true
+		}) or {
+			errors.destroy_error(err)
+			drop_slot(ic)
+			assert false
+			return
+		}
+	}
+	ic.append(100) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	ic.append_null() or {
+		errors.destroy_error(err)
+		assert false
+	}
+	ic.append(100) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	iv := ic.as_view() or {
+		errors.destroy_error(err)
+		ic.destroy()
+		drop_slot(ic)
+		assert false
+		return
+	}
+	mut id := own_slot[IntDictionary]()
+	unsafe {
+		*id = encode_i64_column(iv, cfg) or {
+			errors.destroy_error(err)
+			drop_slot(id)
+			ic.destroy()
+			drop_slot(ic)
+			assert false
+			return
+		}
+	}
+	ic.destroy()
+	drop_slot(ic)
+	assert id.dict_len() == 1 && id.null_count() == 1
+	mut idec := own_slot[Column[i64]]()
+	unsafe {
+		*idec = id.decode() or {
+			errors.destroy_error(err)
+			drop_slot(idec)
+			id.destroy()
+			drop_slot(id)
+			assert false
+			return
+		}
+	}
+	id.destroy()
+	drop_slot(id)
+	assert idec.len() == 3 && idec.null_count() == 1
+	idec.destroy()
+	drop_slot(idec)
+}
+
+fn test_arrow_export_adopt_copy_and_failures() {
+	fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'id'
+			kind:        .i64_t
+			requirement: .required
+		},
+		schema.FieldSpec{
+			id:          2
+			name:        'tag'
+			kind:        .string_t
+			requirement: .optional
+		},
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := schema.new_schema('arrow_t', schema.SchemaVersion{ major: 1 }, fields, schema.SchemaLimits{
+		max_fields:     8
+		max_name_bytes: 32
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		s.destroy()
+	}
+	mut bb := new_batch_builder(&s, BatchConfig{
+		max_rows:         4
+		max_string_bytes: 64
+		nan_policy:       .allow_nan
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		bb.destroy()
+	}
+	bb.append_i64(0, 10) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_i64(0, 20) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_i64(0, 30) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_string(1, 'a') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_null(1) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_string(1, 'b') or {
+		errors.destroy_error(err)
+		assert false
+	}
+	mut batch := bb.finish() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	col0_addr := (batch.column_at[i64](0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}).values_view() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}.address() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	mut exp := export_arrow_batch(&batch) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	exp_addr := exp.exported_data_address(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert exp_addr == col0_addr
+
+	// Destroy original batch BEFORE zero-copy adopt!
+	batch.destroy()
+
+	icfg_adopt := ArrowImportConfig{
+		policy:        .zero_copy_adopt
+		nan_policy:    .allow_nan
+		max_rows:      16
+		max_bytes:     4096
+		schema_limits: schema.SchemaLimits{
+			max_fields:     8
+			max_name_bytes: 32
+		}
+	}
+	mut adopted := import_arrow_export(mut exp, icfg_adopt) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		adopted.destroy()
+	}
+	assert exp.is_released()
+	assert adopted.row_count() == 3
+
+	// Re-export and fail on unsupported format without releasing caller export
+	mut exp2 := export_arrow_batch(&adopted) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		exp2.release()
+		exp2.release()
+	}
+	mut rs := exp2.raw_schema() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut ra := exp2.raw_array() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut child0 := C.query_arrow_schema_child_at(rs, 0)
+	orig_fmt := child0.format
+	bad_fmt := 'tdD'
+	child0.format = &char(bad_fmt.str)
+	if _ := import_arrow_batch(mut rs, mut ra, icfg_adopt) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_unsupported
+		errors.destroy_error(err)
+	}
+	// Restore format and verify exp2 was NOT released on failure
+	child0.format = orig_fmt
+	assert exp2.is_valid()
+
+	// Import via .copy
+	icfg_copy := ArrowImportConfig{
+		policy:        .copy
+		nan_policy:    .allow_nan
+		max_rows:      16
+		max_bytes:     4096
+		schema_limits: schema.SchemaLimits{
+			max_fields:     8
+			max_name_bytes: 32
+		}
+	}
+	mut copied := import_arrow_export(mut exp2, icfg_copy) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		copied.destroy()
+	}
+	assert copied.row_count() == 3
+}
+
+fn test_budget_rollback_and_single_lease_lifecycle() {
+	mut s := make_test_schema() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		s.destroy()
+	}
+	mut tight := resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(32)
+			hard: resources.finite_limit(32)
+		}
+		max_active_leases: 8
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		tight.destroy()
+	}
+	if _ := new_batch_builder_with_budget(&s, BatchConfig{
+		max_rows:   8
+		nan_policy: .allow_nan
+	}, mut tight)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert tight.used() == 0
+
+	mut large := resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(1 << 20)
+			hard: resources.finite_limit(1 << 20)
+		}
+		max_active_leases: 16
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		large.destroy()
+	}
+	mut bb := new_batch_builder_with_budget(&s, BatchConfig{
+		max_rows:   4
+		nan_policy: .allow_nan
+	}, mut large) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	used_after_build := large.used()
+	assert used_after_build > 0
+	bb.append_i64(0, 1) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	bb.append_f32(1, f32(2.0)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	mut batch := bb.finish() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert large.used() == used_after_build
+
+	mut sl := batch.slice(0, 1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert large.used() == used_after_build
+	mut exp := export_arrow_batch(&sl) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert large.used() == used_after_build
+	batch.destroy()
+	assert large.used() == used_after_build
+	sl.destroy()
+	assert large.used() == used_after_build
+	exp.release()
+	assert large.used() == 0
+}
+
+fn worker_read_slice(sl_in Batch) {
+	mut sl := sl_in
+	col := sl.column[i64]('id') or {
+		errors.destroy_error(err)
+		sl.destroy()
+		assert false
+		return
+	}
+	assert col.len() == 1
+	v, ok := col.at(0) or {
+		errors.destroy_error(err)
+		sl.destroy()
+		assert false
+		return
+	}
+	assert ok && v >= 100
+	sl.destroy()
+}
+
+fn test_concurrent_slice_refcount_tsan() {
+	mut s := make_test_schema() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		s.destroy()
+	}
+	mut bb := new_batch_builder(&s, BatchConfig{
+		max_rows:   4
+		nan_policy: .allow_nan
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		bb.destroy()
+	}
+	for i := 0; i < 4; i++ {
+		bb.append_i64(0, i64(100 + i)) or {
+			errors.destroy_error(err)
+			assert false
+		}
+		bb.append_f32(1, f32(i)) or {
+			errors.destroy_error(err)
+			assert false
+		}
+	}
+	mut batch := own_slot[Batch]()
+	unsafe {
+		*batch = bb.finish() or {
+			errors.destroy_error(err)
+			drop_slot(batch)
+			assert false
+			return
+		}
+	}
+	s0 := batch.slice(0, 1) or {
+		errors.destroy_error(err)
+		assert false
+		Batch{}
+	}
+	s1 := batch.slice(1, 1) or {
+		errors.destroy_error(err)
+		assert false
+		Batch{}
+	}
+	s2 := batch.slice(2, 1) or {
+		errors.destroy_error(err)
+		assert false
+		Batch{}
+	}
+	s3 := batch.slice(3, 1) or {
+		errors.destroy_error(err)
+		assert false
+		Batch{}
+	}
+	batch.destroy()
+	drop_slot(batch)
+
+	threads := [
+		spawn worker_read_slice(s0),
+		spawn worker_read_slice(s1),
+		spawn worker_read_slice(s2),
+		spawn worker_read_slice(s3),
+	]
+	defer {
+		unsafe { threads.wait() }
+		unsafe { threads.free() }
+	}
+}
+
+fn test_arrow_slice_export_import_roundtrip() ! {
+	fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'id'
+			kind:        .i64_t
+			requirement: .optional
+		},
+		schema.FieldSpec{
+			id:          2
+			name:        'flag'
+			kind:        .bool_t
+			requirement: .optional
+		},
+		schema.FieldSpec{
+			id:          3
+			name:        'tag'
+			kind:        .string_t
+			requirement: .optional
+		},
+		schema.FieldSpec{
+			id:          4
+			name:        'raw'
+			kind:        .bytes_t
+			requirement: .optional
+		},
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut sch := own_slot[schema.Schema]()
+	unsafe {
+		*sch = schema.new_schema('arrow_slice_t', schema.SchemaVersion{ major: 1 }, fields,
+			schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+	}
+	defer {
+		sch.destroy()
+		drop_slot(sch)
+	}
+	mut bb := own_slot[BatchBuilder]()
+	unsafe {
+		*bb = new_batch_builder(sch, BatchConfig{
+			max_rows:         6
+			max_string_bytes: 128
+			nan_policy:       .allow_nan
+		})!
+	}
+	defer {
+		bb.destroy()
+		drop_slot(bb)
+	}
+	tags := ['t0', 't1', 't2', 't3', 't4', 't5']
+	defer {
+		unsafe { (&array(&tags)).free() }
+	}
+	for i in 0 .. 6 {
+		if i == 3 {
+			bb.append_null(0)!
+			bb.append_null(1)!
+			bb.append_null(2)!
+			bb.append_null(3)!
+		} else {
+			bb.append_i64(0, i64(100 + i))!
+			bb.append_bool(1, i % 2 == 0)!
+			bb.append_string(2, tags[i])!
+			bval := [u8(i), u8(i + 1)]
+			bb.append_bytes(3, bval) or {
+				unsafe { bval.free() }
+				return err
+			}
+			unsafe { bval.free() }
+		}
+	}
+	mut full := own_slot[Batch]()
+	unsafe {
+		*full = bb.finish()!
+	}
+	mut sl := own_slot[Batch]()
+	unsafe {
+		*sl = full.slice(2, 3) or {
+			full.destroy()
+			drop_slot(full)
+			drop_slot(sl)
+			return err
+		}
+	}
+	full.destroy()
+	drop_slot(full)
+	defer {
+		sl.destroy()
+		drop_slot(sl)
+	}
+
+	// 1) .copy import of sliced batch (non-zero child offset)
+	mut exp1 := own_slot[ArrowBatchExport]()
+	unsafe {
+		*exp1 = export_arrow_batch(sl) or {
+			drop_slot(exp1)
+			return err
+		}
+	}
+	mut imp_copy := own_slot[Batch]()
+	unsafe {
+		*imp_copy = import_arrow_export(mut exp1, ArrowImportConfig{
+			policy:        .copy
+			nan_policy:    .allow_nan
+			max_rows:      16
+			max_bytes:     1 << 20
+			schema_limits: schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+		}) or {
+			exp1.destroy()
+			drop_slot(exp1)
+			drop_slot(imp_copy)
+			return err
+		}
+	}
+	drop_slot(exp1)
+	defer {
+		imp_copy.destroy()
+		drop_slot(imp_copy)
+	}
+	assert imp_copy.row_count() == 3
+	c_id := imp_copy.column[i64]('id')!
+	v0, ok0 := c_id.at(0)!
+	assert ok0 && v0 == 102
+	_, ok1 := c_id.at(1)!
+	assert !ok1
+	c_tag := imp_copy.string_column('tag')!
+	s2, oks2 := c_tag.at(2)!
+	assert oks2
+	assert s2.len() == 2 && (s2.byte_at(0)!) == `t` && (s2.byte_at(1)!) == `4`
+
+	// 2) .zero_copy_adopt import of sliced batch (non-zero child offset)
+	mut exp2 := own_slot[ArrowBatchExport]()
+	unsafe {
+		*exp2 = export_arrow_batch(sl) or {
+			drop_slot(exp2)
+			return err
+		}
+	}
+	mut imp_zc := own_slot[Batch]()
+	unsafe {
+		*imp_zc = import_arrow_export(mut exp2, ArrowImportConfig{
+			policy:        .zero_copy_adopt
+			nan_policy:    .allow_nan
+			max_rows:      16
+			max_bytes:     1 << 20
+			schema_limits: schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+		}) or {
+			exp2.destroy()
+			drop_slot(exp2)
+			drop_slot(imp_zc)
+			return err
+		}
+	}
+	drop_slot(exp2)
+	defer {
+		imp_zc.destroy()
+		drop_slot(imp_zc)
+	}
+	assert imp_zc.row_count() == 3
+	c_flag := imp_zc.bool_column('flag')!
+	b0, okb0 := c_flag.at(0)!
+	assert okb0 && b0 == true
+	c_raw := imp_zc.bytes_column('raw')!
+	r2, okr2 := c_raw.at(2)!
+	assert okr2 && r2.len() == 2 && (r2.at(0) or { u8(255) }) == 4
+}
+
+fn test_arrow_import_contradictory_null_count_rejected() ! {
+	fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'id'
+			kind:        .i64_t
+			requirement: .optional
+		},
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut sch := own_slot[schema.Schema]()
+	unsafe {
+		*sch = schema.new_schema('arrow_nc', schema.SchemaVersion{ major: 1 }, fields,
+			schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 })!
+	}
+	defer {
+		sch.destroy()
+		drop_slot(sch)
+	}
+	mut bb := own_slot[BatchBuilder]()
+	unsafe {
+		*bb = new_batch_builder(sch, BatchConfig{
+			max_rows:         4
+			max_string_bytes: 32
+			nan_policy:       .allow_nan
+		})!
+	}
+	defer {
+		bb.destroy()
+		drop_slot(bb)
+	}
+	bb.append_i64(0, 10)!
+	bb.append_i64(0, 20)!
+	mut batch := own_slot[Batch]()
+	unsafe {
+		*batch = bb.finish()!
+	}
+	defer {
+		batch.destroy()
+		drop_slot(batch)
+	}
+	mut exp := own_slot[ArrowBatchExport]()
+	unsafe {
+		*exp = export_arrow_batch(batch)!
+	}
+	defer {
+		exp.release()
+		drop_slot(exp)
+	}
+	// Mutate child array null_count to 1 when actual bitmap/validity has 0 nulls
+	child_a := C.query_arrow_array_child_at(exp.c_array, 0)
+	mut mut_ca := unsafe { child_a }
+	mut_ca.null_count = 1
+	if mut imp := import_arrow_batch(mut exp.c_schema, mut exp.c_array, ArrowImportConfig{
+		policy:        .copy
+		nan_policy:    .allow_nan
+		max_rows:      8
+		max_bytes:     1 << 16
+		schema_limits: schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+	})
+	{
+		imp.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	// Export must NOT have been released on error
+	assert C.query_arrow_array_is_released(exp.c_array) == 0
+
+	// Mutate parent offset > max_i32 (must fail with err_overflow BEFORE scanning validity bitmap)
+	mut_ca.null_count = 0
+	mut mut_pa := unsafe { exp.c_array }
+	mut_pa.offset = i64(max_i32) + 1
+	if mut imp2 := import_arrow_batch(mut exp.c_schema, mut exp.c_array, ArrowImportConfig{
+		policy:        .copy
+		nan_policy:    .allow_nan
+		max_rows:      8
+		max_bytes:     1 << 16
+		schema_limits: schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+	})
+	{
+		imp2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	assert C.query_arrow_array_is_released(exp.c_array) == 0
+	mut_pa.offset = 0
+}
