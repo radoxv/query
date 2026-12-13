@@ -12,4 +12,4 @@ permissions:
 
 jobs:
   release:
-    uses: radoxv/.github/.github/workflows/v-library-release.yml@cdc586491cde74a12647f63ad085479de7d44551 # v1.0.2
+    uses: radoxv/.github/.github/workflows/v-library-release.yml@ae46cdbed365e2f269cfa04672bbe21f51d82949 # v1.0.2
