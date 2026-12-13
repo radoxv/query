@@ -1,30 +1,34 @@
 #!/usr/bin/env python3
-"""Deterministic documentation, metadata, link, snippet, and CHANGELOG consistency gate.
+"""Deterministic documentation, metadata, link, hygiene, snippet, and CHANGELOG gate.
 
-Reusable across radoxv V libraries (stdlib-only, fail-closed):
-1. Version parity: v.mod vs root module `pub const version`, .v-version vs vlint.toml vs README.md.
-2. CI vlint parity: pinned vlint version matches README.md and SHA-256 is a valid 64-char hex digest.
-3. DRIFT summary parity: README.md contract/case counts match .drift/contracts/*.toml (when stated).
-4. Module doc coverage: every submodule has docs/modules/<submod>.md linked in README.md.
-5. Internal Markdown link integrity across README.md, CHANGELOG.md, docs/**/*.md, .github/**/*.md.
-6. Optional README Quick Start V snippet compile check under `-W -gc none -check` (--check-snippets).
-7. Optional PR CHANGELOG guard (--check-changelog --base-ref <ref> [--skip-changelog]).
+Canonical across radoxv V libraries (stdlib-only, fail-closed):
+1. Version parity: v.mod vs root `<mod>.v` `pub const version`, .v-version vs vlint.toml vs README.md.
+2. CI vlint parity: valid SHA-256 format, no contradictory or stale hardcoded vlint version in README.
+3. DRIFT summary parity: README contract/case count parity against .drift/contracts/*.toml.
+4. Module & release doc coverage: root + nested submodules linked in README.md, plus docs/release.md.
+5. Internal Markdown link, anchor, and LF line-ending integrity across README/CHANGELOG/docs/.github.
+6. README hygiene guardrails: badge image integrity, core sections, examples link, no stale hardcoded
+   tool/dependency pins in prose, no internal planning jargon, and readability bounds.
+7. Optional README Quick Start V snippet compile check under `-W -gc none -check` (--check-snippets).
+8. Optional PR CHANGELOG guard (--check-changelog --base-ref <ref> [--skip-changelog]).
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-MD_LINK_RE = re.compile(r'!?\[[^\]]*\]\(([^)]+)\)')
-FENCE_RE = re.compile(r'^\s*```')
+MD_IMG_RE = re.compile(r'!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+MD_LINK_RE = re.compile(r'(?<!\!)\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})')
 VMOD_NAME_RE = re.compile(r"^\s*name:\s*'([^']+)'", re.M)
 VMOD_VER_RE = re.compile(r"^\s*version:\s*'([^']+)'", re.M)
 ROOT_VER_RE = re.compile(r"^\s*pub\s+const\s+version\s*=\s*'([^']+)'", re.M)
@@ -44,6 +48,43 @@ CODE_OR_POLICY_PATTERNS = (
     re.compile(r'^\.github/workflows/'),
 )
 
+REQUIRED_README_H2 = (
+    'Installation',
+    'Quick Start',
+    'Modules',
+    'Documentation',
+    'Verification & Development',
+    'Community & Support',
+    'License',
+)
+
+FORBIDDEN_README_PATTERNS = (
+    ('internal catalog jargon "V6"', re.compile(r'\bV6\b')),
+    ('internal priority tag "(P1)"/"(P2)"', re.compile(r'\(P[12]\)')),
+    ('maintainer hardening command', re.compile(r'harden-github-repo')),
+    ('template placeholder "OWNER/REPO"', re.compile(r'\bOWNER/REPO\b')),
+    ('template leftover "new_counter"', re.compile(r'\bnew_counter\b')),
+    ('template leftover "oss-publishing.md"', re.compile(r'oss-publishing\.md')),
+    ('manual-slice Quick Start workaround ".noslices"', re.compile(r'flags\.set\(\.noslices\)')),
+    ('manual-array Quick Start workaround "(&array("', re.compile(r'\(&array\(')),
+)
+
+SIBLING_REPOS = (
+    'ai', 'app', 'base', 'bench', 'check', 'codec', 'collections', 'compute',
+    'embedded', 'energy', 'flow', 'geometry', 'inspect', 'iot', 'kernels',
+    'linalg', 'memory', 'observations', 'observe', 'quantum', 'query',
+    'robotics', 'science', 'search', 'security', 'simulation', 'state',
+    'storage', 'syncdata', 'tasks', 'tensor', 'wire',
+)
+SIBLING_VER_RE = re.compile(
+    r'(?:radoxv/)?(' + '|'.join(SIBLING_REPOS) + r')`?\s*\(?`?(?:@?v?)([0-9]+\.[0-9]+\.[0-9]+)\b'
+)
+HARDCODED_DRIFT_VER_RE = re.compile(r'\bDRIFT`?\s+v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)\b')
+HARDCODED_VLINT_VER_RE = re.compile(r'vlint`?\s+v?([0-9]+\.[0-9]+\.[0-9]+)\b', re.I)
+
+MAX_README_INTRO_LINES = 35
+MAX_QUICK_START_LINES = 90
+
 
 def read_text(path: Path) -> str:
     return path.read_text(encoding='utf-8')
@@ -52,13 +93,45 @@ def read_text(path: Path) -> str:
 def strip_fenced_blocks(text: str) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     in_fence = False
+    fence_char = ''
     for lineno, line in enumerate(text.splitlines(), 1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
+        m = FENCE_RE.match(line)
+        if m:
+            ch = m[1][0]
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+                continue
+            if ch == fence_char:
+                in_fence = False
+                fence_char = ''
+                continue
         if not in_fence:
             out.append((lineno, line))
     return out
+
+
+def github_heading_slug(heading_text: str) -> str:
+    t = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', heading_text)
+    t = re.sub(r'[`*_~]', '', t)
+    t = t.strip().lower()
+    t = re.sub(r'[^\w\s-]', '', t)
+    t = re.sub(r'\s+', '-', t)
+    return t
+
+
+def extract_heading_slugs(text: str) -> set[str]:
+    slugs: set[str] = set()
+    counts: dict[str, int] = defaultdict(int)
+    for _, line in strip_fenced_blocks(text):
+        m = re.match(r'^#{1,6}\s+(.*)$', line)
+        if not m:
+            continue
+        base = github_heading_slug(m[1])
+        idx = counts[base]
+        slugs.add(base if idx == 0 else f'{base}-{idx}')
+        counts[base] += 1
+    return slugs
 
 
 def parse_vmod(root: Path) -> tuple[str | None, str | None]:
@@ -97,6 +170,8 @@ def check_versions_and_ci(root: Path, errors: list[str]) -> None:
     readme = root / 'README.md'
     readme_txt = read_text(readme) if readme.is_file() else ''
     if v_ver and readme_txt:
+        if f'V {v_ver}' not in readme_txt:
+            errors.append(f'README.md: missing expected pinned V baseline "V {v_ver}"')
         for vm in re.finditer(r'\bV\s+([0-9]+\.[0-9]+\.[0-9]+)\b', readme_txt):
             if vm[1] != v_ver:
                 errors.append(
@@ -104,6 +179,7 @@ def check_versions_and_ci(root: Path, errors: list[str]) -> None:
                 )
 
     ci_yml = root / '.github/workflows/ci.yml'
+    ci_vlint_ver: str | None = None
     if ci_yml.is_file():
         ci_txt = read_text(ci_yml)
         ver_m = re.search(r'(?:vlint_ver=|vlint_version:\s*)["\']?([0-9]+\.[0-9]+\.[0-9]+)["\']?', ci_txt)
@@ -112,13 +188,29 @@ def check_versions_and_ci(root: Path, errors: list[str]) -> None:
             errors.append(
                 f'.github/workflows/ci.yml: invalid vlint SHA-256 length/format ({len(sha_m[1])} chars): {sha_m[1]}'
             )
-        if ver_m and readme_txt:
+        if ver_m:
             ci_vlint_ver = ver_m[1]
-            for rm in re.finditer(r'vlint`?\s+([0-9]+\.[0-9]+\.[0-9]+)', readme_txt):
-                if rm[1] != ci_vlint_ver:
+
+    if readme_txt:
+        for lineno, line in strip_fenced_blocks(readme_txt):
+            for rm in HARDCODED_VLINT_VER_RE.finditer(line):
+                if ci_vlint_ver:
+                    if rm[1] != ci_vlint_ver:
+                        errors.append(
+                            f'README.md:{lineno}: mentions vlint {rm[1]} but ci.yml pins vlint {ci_vlint_ver}'
+                        )
+                else:
                     errors.append(
-                        f'README.md: mentions vlint {rm[1]} but .github/workflows/ci.yml pins vlint {ci_vlint_ver}'
+                        f'README.md:{lineno}: hardcoded vlint version "{rm[0]}"; reference vlint.toml instead'
                     )
+            for dm in HARDCODED_DRIFT_VER_RE.finditer(line):
+                errors.append(
+                    f'README.md:{lineno}: hardcoded DRIFT version "{dm[0]}"; reference tools/drift/cli-version instead'
+                )
+            for sm in SIBLING_VER_RE.finditer(line):
+                errors.append(
+                    f'README.md:{lineno}: hardcoded dependency version "{sm[0]}"; reference .github/workflows/ci.yml instead'
+                )
 
 
 def check_drift_counts(root: Path, errors: list[str]) -> None:
@@ -129,13 +221,18 @@ def check_drift_counts(root: Path, errors: list[str]) -> None:
     contract_files = sorted(contracts_dir.glob('*.toml'))
     n_contracts = len(contract_files)
     n_cases = sum(len(DRIFT_CASE_RE.findall(read_text(p))) for p in contract_files)
+    if n_contracts == 0:
+        return
     readme_txt = read_text(readme)
     m = re.search(r'(\d+)\s+contracts?\s*/\s*(\d+)\s+cases?', readme_txt)
-    if m:
-        if int(m[1]) != n_contracts or int(m[2]) != n_cases:
-            errors.append(
-                f'README.md: states "{m[0]}" but .drift/contracts/ has {n_contracts} contracts / {n_cases} cases'
-            )
+    if not m:
+        errors.append(
+            f'README.md: missing DRIFT summary count ({n_contracts} contracts / {n_cases} cases)'
+        )
+    elif int(m[1]) != n_contracts or int(m[2]) != n_cases:
+        errors.append(
+            f'README.md: states "{m[0]}" but .drift/contracts/ has {n_contracts} contracts / {n_cases} cases'
+        )
 
 
 def check_module_docs(root: Path, errors: list[str]) -> None:
@@ -148,17 +245,32 @@ def check_module_docs(root: Path, errors: list[str]) -> None:
         'bridges', 'ci', 'docs', 'drift_tests', 'examples', 'governance',
         'profiles', 'scripts', 'starter', 'tests', 'tools', 'vendor', 'verifier',
     }
-    submods = sorted(
-        d.name for d in root.iterdir()
-        if d.is_dir() and not d.name.startswith('.') and d.name not in excluded
-        and any(p.suffix == '.v' and not p.name.endswith('_test.v') for p in d.iterdir())
-    )
-    for sub in submods:
-        doc_rel = f'docs/modules/{sub}.md'
+    mod_name, _ = parse_vmod(root)
+    if mod_name:
+        root_doc = f'docs/modules/{mod_name}.md'
+        if (root / root_doc).is_file() and root_doc not in readme_txt:
+            errors.append(f'README.md: missing link to {root_doc}')
+
+    submod_slugs: set[str] = set()
+    for p in root.rglob('*.v'):
+        if p.name.endswith('_test.v'):
+            continue
+        rel_parts = p.parent.relative_to(root).parts
+        if not rel_parts:
+            continue
+        if any(part.startswith('.') or part in excluded for part in rel_parts):
+            continue
+        submod_slugs.add('-'.join(rel_parts))
+
+    for slug in sorted(submod_slugs):
+        doc_rel = f'docs/modules/{slug}.md'
         if not (root / doc_rel).is_file():
             errors.append(f'missing module specification: {doc_rel}')
         elif doc_rel not in readme_txt:
             errors.append(f'README.md: missing link to {doc_rel}')
+
+    if (root / 'docs/release.md').is_file() and 'docs/release.md' not in readme_txt:
+        errors.append('README.md: missing link to docs/release.md')
 
 
 def check_markdown_links(root: Path, errors: list[str]) -> None:
@@ -172,21 +284,117 @@ def check_markdown_links(root: Path, errors: list[str]) -> None:
         if d.is_dir():
             md_files.extend(sorted(d.rglob('*.md')))
 
+    slug_cache: dict[Path, set[str]] = {}
+
+    def slugs_for(md_path: Path) -> set[str]:
+        if md_path not in slug_cache:
+            slug_cache[md_path] = extract_heading_slugs(read_text(md_path))
+        return slug_cache[md_path]
+
     for md in md_files:
         rel_md = md.relative_to(root)
-        for lineno, line in strip_fenced_blocks(read_text(md)):
-            # Strip inline code spans so literal `[x](y)` examples do not false-positive.
+        raw = md.read_bytes()
+        if rel_md.as_posix() in ('README.md', 'CHANGELOG.md') and b'\r\n' in raw:
+            errors.append(f'{rel_md}: contains CRLF line endings (use LF)')
+        text = raw.decode('utf-8')
+        for lineno, line in strip_fenced_blocks(text):
             clean = re.sub(r'`[^`]*`', '', line)
-            for m in MD_LINK_RE.finditer(clean):
+            for im in MD_IMG_RE.finditer(clean):
+                img_target = im[1].strip()
+                if img_target.startswith('https://github.com/'):
+                    clean_url = img_target.split('?', 1)[0].split('#', 1)[0].lower()
+                    if not clean_url.endswith(('.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif')):
+                        errors.append(
+                            f'{rel_md}:{lineno}: image URL points to a GitHub web page instead of an image asset: "{img_target}"'
+                        )
+                elif img_target and not img_target.startswith(('http://', 'https://', 'mailto:', '#')):
+                    target_path = img_target.split('#', 1)[0].split('?', 1)[0].strip()
+                    if target_path and not (md.parent / target_path).resolve().exists():
+                        errors.append(f'{rel_md}:{lineno}: broken image target "{img_target}"')
+            # Strip inner image markdown before scanning outer links so [![alt](img)](href) parses cleanly.
+            clean_links = MD_IMG_RE.sub('IMG', clean)
+            for m in MD_LINK_RE.finditer(clean_links):
                 raw_target = m[1].strip()
-                if not raw_target or raw_target.startswith(('http://', 'https://', 'mailto:', '#')):
+                if not raw_target or raw_target.startswith(('http://', 'https://', 'mailto:')):
                     continue
-                target_path = raw_target.split('#', 1)[0].split('?', 1)[0].strip()
+                if raw_target.startswith('#'):
+                    anchor = raw_target[1:]
+                    if anchor and anchor not in slugs_for(md.resolve()):
+                        errors.append(f'{rel_md}:{lineno}: broken anchor "{raw_target}"')
+                    continue
+                parts = raw_target.split('#', 1)
+                target_path = parts[0].split('?', 1)[0].strip()
+                anchor = parts[1].strip() if len(parts) > 1 else ''
                 if not target_path:
                     continue
                 resolved = (md.parent / target_path).resolve()
                 if not resolved.exists():
                     errors.append(f'{rel_md}:{lineno}: broken link target "{raw_target}"')
+                elif anchor and resolved.is_file() and resolved.suffix.lower() == '.md':
+                    if anchor not in slugs_for(resolved):
+                        errors.append(f'{rel_md}:{lineno}: broken anchor "{raw_target}"')
+
+
+def check_readme_hygiene(root: Path, errors: list[str]) -> None:
+    readme = root / 'README.md'
+    if not readme.is_file():
+        return
+    mod_name, _ = parse_vmod(root)
+    v_ver_file = root / '.v-version'
+    v_ver = read_text(v_ver_file).strip() if v_ver_file.is_file() else None
+
+    txt = read_text(readme)
+    lines = txt.splitlines()
+
+    # Standard badge checks in top 15 lines
+    top = '\n'.join(lines[:15])
+    if mod_name:
+        if f'radoxv/{mod_name}/ci.yml' not in top and f'radoxv/{mod_name}/actions/workflows/ci.yml/badge.svg' not in top:
+            errors.append(f'README.md: missing CI badge for radoxv/{mod_name}')
+        for cm in re.finditer(r'radoxv/([a-z0-9_-]+)/(?:ci\.yml|actions/workflows/ci\.yml)', top):
+            if cm[1] != mod_name:
+                errors.append(f'README.md: CI badge references radoxv/{cm[1]}, expected radoxv/{mod_name}')
+    if v_ver and f'V-{v_ver}' not in top:
+        errors.append(f'README.md: missing V {v_ver} badge in header')
+    if 'license-MIT' not in top and 'License: MIT' not in top:
+        errors.append('README.md: missing MIT license badge in header')
+    if 'github.com/sponsors/rad-ox' not in top:
+        errors.append('README.md: missing GitHub Sponsors badge in header')
+
+    # Required H2 headings
+    h2s = {m[1].strip() for _, line in strip_fenced_blocks(txt) if (m := re.match(r'^##\s+(.+)$', line))}
+    for req in REQUIRED_README_H2:
+        if req not in h2s:
+            errors.append(f'README.md: missing required section "## {req}"')
+
+    # Intro readability bound
+    first_h2 = next((i for i, line in enumerate(lines, 1) if line.startswith('## ')), len(lines))
+    if first_h2 - 1 > MAX_README_INTRO_LINES:
+        errors.append(
+            f'README.md: intro before first H2 is {first_h2 - 1} lines (limit {MAX_README_INTRO_LINES})'
+        )
+
+    # Examples link check when runnable examples exist
+    examples_dir = root / 'examples'
+    if examples_dir.is_dir() and any(examples_dir.rglob('*.v')):
+        if not re.search(r'\]\(examples/', txt):
+            errors.append('README.md: missing Markdown link to examples/')
+
+    # Forbidden internal jargon / leftovers / Quick Start workarounds
+    for lineno, line in enumerate(lines, 1):
+        for label, pat in FORBIDDEN_README_PATTERNS:
+            if pat.search(line):
+                errors.append(f'README.md:{lineno}: contains {label}')
+
+    # Quick Start length bound
+    fence = '`' * 3
+    qm = re.search(r'##\s+Quick Start\b.*?' + fence + r'v\n(.*?)' + fence, txt, re.S)
+    if qm:
+        qs_lines = len(qm[1].splitlines())
+        if qs_lines > MAX_QUICK_START_LINES:
+            errors.append(
+                f'README.md: Quick Start V snippet is {qs_lines} lines (limit {MAX_QUICK_START_LINES}; move full tour to examples/)'
+            )
 
 
 def check_readme_snippets(root: Path, errors: list[str]) -> None:
@@ -292,6 +500,7 @@ def main() -> int:
     check_drift_counts(root, errors)
     check_module_docs(root, errors)
     check_markdown_links(root, errors)
+    check_readme_hygiene(root, errors)
     if args.check_snippets:
         check_readme_snippets(root, errors)
     if args.check_changelog:
