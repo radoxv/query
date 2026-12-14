@@ -17,7 +17,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check check-ci package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -122,6 +122,8 @@ bridge-provenance:
 	sha256sum -c --quiet tools/drift/bridges/drift_v/PROVENANCE.sha256
 
 check: check-imports check-docs ext-probe fmt vet test lsan lint drift-check drift-gate bridge-provenance
+
+check-ci: check tsan
 
 package:
 	tools/package.sh query '$(VERSION)' '$(EPOCH)' '$(OUT)' $(if $(BIN),'$(BIN)')
