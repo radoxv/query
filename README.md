@@ -155,15 +155,16 @@ cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh
-V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate
-make tsan                                     # ThreadSanitizer suite (also enabled in CI)
-make package                                  # reproducible source archive and SHA256SUMS in .build/dist
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check     # local verification gate (excludes TSan)
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check-ci  # Linux CI parity (runs make check && make tsan)
+make tsan                                      # ThreadSanitizer suite (also enabled in CI)
+make package                                   # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
 <details>
 <summary>Individual verification targets</summary>
 
-`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make check-ci`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
 
 </details>
 
