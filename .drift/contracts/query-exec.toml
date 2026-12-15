@@ -184,7 +184,7 @@ then.bool_secondary = true
 then.items = [2, 4, 6, 9, 0]
 
 [approval]
-behavior_ref = "dr2b:e78b314281f0"
+behavior_ref = "dr2b:971bfe3ddb70"
 assurance_ref = "dr2a:f47c28c744a8"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T11:16:37Z
+at = 2026-12-15T10:25:54Z
