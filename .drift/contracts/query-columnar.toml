@@ -150,7 +150,7 @@ then.bool_secondary = true
 then.text_output = "alpha:10,beta:42"
 
 [approval]
-behavior_ref = "dr2b:f6eed8c87347"
+behavior_ref = "dr2b:b527fa8b3c52"
 assurance_ref = "dr2a:878ba4d61a61"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T11:16:37Z
+at = 2026-12-15T10:25:54Z

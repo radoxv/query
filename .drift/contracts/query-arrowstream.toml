@@ -51,3 +51,9 @@ then.int_output = 72204
 then.int_secondary = 72205
 then.int_tertiary = 72202
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:2149efd50228"
+assurance_ref = "dr2a:41bb8913514a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-15T10:25:54Z
