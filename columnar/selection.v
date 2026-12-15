@@ -2,6 +2,7 @@ module columnar
 
 import base.errors
 import collections.bitset
+import math.bits as mbits
 import memory
 
 // Selection is a validated row-index vector supporting collections.bitset
@@ -367,4 +368,265 @@ pub fn (mut s Selection) destroy() {
 	s.source_rows = 0
 	s.ordered = false
 	s.initialized = false
+}
+
+fn compact_fixed_col_from_mask[T](src_blk &ColBlock, src_off int, mut dst_blk ColBlock, mask []u64, rows int) {
+	src_vals := unsafe { &T(src_blk.data_ptr) }
+	dst_vals := unsafe { &T(dst_blk.data_ptr) }
+	n_words := (rows + 63) / 64
+	mut k := 0
+	if src_blk.valid_ptr == unsafe { nil } || src_blk.nulls_total == 0 {
+		for wi := 0; wi < n_words; wi++ {
+			mut w := mask[wi]
+			base := wi * 64
+			if base + 64 > rows {
+				rem := rows - base
+				w &= (u64(1) << u64(rem)) - u64(1)
+			}
+			for w != 0 {
+				tz := mbits.trailing_zeros_64(w)
+				unsafe {
+					dst_vals[k] = src_vals[src_off + base + tz]
+				}
+				bitmap_set_valid(dst_blk.valid_ptr, k)
+				k++
+				w &= w - 1
+			}
+		}
+		return
+	}
+	for wi := 0; wi < n_words; wi++ {
+		mut w := mask[wi]
+		base := wi * 64
+		if base + 64 > rows {
+			rem := rows - base
+			w &= (u64(1) << u64(rem)) - u64(1)
+		}
+		for w != 0 {
+			tz := mbits.trailing_zeros_64(w)
+			s_idx := src_off + base + tz
+			if !bitmap_is_valid(src_blk.valid_ptr, s_idx) {
+				bitmap_clear_valid(dst_blk.valid_ptr, k)
+				dst_blk.nulls_total++
+			} else {
+				bitmap_set_valid(dst_blk.valid_ptr, k)
+				unsafe {
+					dst_vals[k] = src_vals[s_idx]
+				}
+			}
+			k++
+			w &= w - 1
+		}
+	}
+}
+
+// compact_mask materializes a new independent Batch containing rows whose bit in mask
+// (LSB-first []u64) is set within [0, b.row_count()), preserving ascending row order.
+// Returns a zero-copy slice when all rows are selected.
+pub fn (b &Batch) compact_mask(mask []u64) !Batch {
+	if !b.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized batch')
+	}
+	rows := b.rows
+	if rows == 0 {
+		return b.slice(0, 0)
+	}
+	n_words := (rows + 63) / 64
+	if mask.len < n_words {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'selection mask shorter than batch row_count')
+	}
+	mut selected := 0
+	for wi := 0; wi < n_words; wi++ {
+		mut w := mask[wi]
+		if wi == n_words - 1 && (rows & 63) != 0 {
+			w &= (u64(1) << u64(rows & 63)) - u64(1)
+		}
+		if w != 0 {
+			selected += mbits.ones_count_64(w)
+		}
+	}
+	if selected == rows {
+		return b.slice(0, rows)
+	}
+	if selected == 0 {
+		return b.slice(0, 0)
+	}
+
+	mut sch_copy := clone_schema_internal(&b.sch)!
+	mut ok := false
+	defer {
+		if !ok {
+			sch_copy.destroy()
+		}
+	}
+	n := b.cols.len
+	mut new_cols := []&ColBlock{len: n, cap: n, init: unsafe { nil }}
+	defer {
+		if !ok {
+			for i := 0; i < n; i++ {
+				if new_cols[i] != unsafe { nil } {
+					release_col_block(new_cols[i])
+				}
+			}
+			unsafe { new_cols.free() }
+		}
+	}
+	mut total_bytes := u64(0)
+	for c := 0; c < n; c++ {
+		src_blk := b.cols[c]
+		src_off := src_blk.base_bit_offset + b.row_offset
+		mut max_str_bytes := 1
+		if src_blk.kind == .string_t || src_blk.kind == .bytes_t {
+			mut sum_bytes := u64(0)
+			for wi := 0; wi < n_words; wi++ {
+				mut w := mask[wi]
+				base := wi * 64
+				if base + 64 > rows {
+					w &= (u64(1) << u64(rows - base)) - u64(1)
+				}
+				for w != 0 {
+					tz := mbits.trailing_zeros_64(w)
+					s_idx := src_off + base + tz
+					if bitmap_is_valid(src_blk.valid_ptr, s_idx) {
+						start := unsafe { src_blk.offsets_ptr[s_idx] }
+						end := unsafe { src_blk.offsets_ptr[s_idx + 1] }
+						sum_bytes += u64(end - start)
+					}
+					w &= w - 1
+				}
+			}
+			if sum_bytes > u64(max_i32) {
+				return errors.new_literal(err_overflow, .invalid_input, 'compacted string/bytes size overflow')
+			}
+			if sum_bytes > 0 {
+				max_str_bytes = int(sum_bytes)
+			}
+		}
+
+		mut dst_blk := alloc_native_col_block_unbudgeted(src_blk.kind, selected, max_str_bytes)!
+		new_cols[c] = dst_blk
+		match src_blk.kind {
+			.i8_t {
+				compact_fixed_col_from_mask[i8](src_blk, src_off, mut dst_blk, mask, rows)
+			}
+			.i16_t {
+				compact_fixed_col_from_mask[i16](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.i32_t {
+				compact_fixed_col_from_mask[i32](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.i64_t {
+				compact_fixed_col_from_mask[i64](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.u8_t {
+				compact_fixed_col_from_mask[u8](src_blk, src_off, mut dst_blk, mask, rows)
+			}
+			.u16_t {
+				compact_fixed_col_from_mask[u16](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.u32_t {
+				compact_fixed_col_from_mask[u32](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.u64_t {
+				compact_fixed_col_from_mask[u64](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.f32_t {
+				compact_fixed_col_from_mask[f32](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.f64_t {
+				compact_fixed_col_from_mask[f64](src_blk, src_off, mut dst_blk, mask,
+					rows)
+			}
+			.bool_t {
+				src_bits := unsafe { &u8(src_blk.data_ptr) }
+				dst_bits := unsafe { &u8(dst_blk.data_ptr) }
+				mut k := 0
+				for wi := 0; wi < n_words; wi++ {
+					mut w := mask[wi]
+					base := wi * 64
+					if base + 64 > rows {
+						w &= (u64(1) << u64(rows - base)) - u64(1)
+					}
+					for w != 0 {
+						tz := mbits.trailing_zeros_64(w)
+						s_idx := src_off + base + tz
+						if !bitmap_is_valid(src_blk.valid_ptr, s_idx) {
+							bitmap_clear_valid(dst_blk.valid_ptr, k)
+							bitmap_clear_valid(dst_bits, k)
+							dst_blk.nulls_total++
+						} else {
+							bitmap_set_valid(dst_blk.valid_ptr, k)
+							if bitmap_is_valid(src_bits, s_idx) {
+								bitmap_set_valid(dst_bits, k)
+							} else {
+								bitmap_clear_valid(dst_bits, k)
+							}
+						}
+						k++
+						w &= w - 1
+					}
+				}
+			}
+			.string_t, .bytes_t {
+				mut k := 0
+				for wi := 0; wi < n_words; wi++ {
+					mut w := mask[wi]
+					base := wi * 64
+					if base + 64 > rows {
+						w &= (u64(1) << u64(rows - base)) - u64(1)
+					}
+					for w != 0 {
+						tz := mbits.trailing_zeros_64(w)
+						s_idx := src_off + base + tz
+						if !bitmap_is_valid(src_blk.valid_ptr, s_idx) {
+							bitmap_clear_valid(dst_blk.valid_ptr, k)
+							dst_blk.nulls_total++
+							unsafe {
+								dst_blk.offsets_ptr[k + 1] = i32(dst_blk.data_len)
+							}
+						} else {
+							bitmap_set_valid(dst_blk.valid_ptr, k)
+							start := unsafe { src_blk.offsets_ptr[s_idx] }
+							end := unsafe { src_blk.offsets_ptr[s_idx + 1] }
+							slen := int(end - start)
+							if slen > 0 {
+								unsafe {
+									vmemcpy(voidptr(u64(dst_blk.data_ptr) + u64(dst_blk.data_len)),
+										voidptr(u64(src_blk.data_ptr) + u64(start)), slen)
+								}
+							}
+							dst_blk.data_len += slen
+							unsafe {
+								dst_blk.offsets_ptr[k + 1] = i32(dst_blk.data_len)
+							}
+						}
+						k++
+						w &= w - 1
+					}
+				}
+			}
+			.unset {
+				return errors.new_literal(err_schema_invalid, .invalid_input, 'unsupported column kind')
+			}
+		}
+		dst_blk.total_rows = selected
+		dst_blk.logical_bytes = compute_block_logical_bytes(dst_blk, selected)
+		total_bytes += dst_blk.logical_bytes
+	}
+	ok = true
+	return Batch{
+		sch:         sch_copy
+		cols:        new_cols
+		row_offset:  0
+		rows:        selected
+		bytes_total: total_bytes
+		initialized: true
+	}
 }

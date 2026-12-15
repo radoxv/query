@@ -6,9 +6,9 @@ contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 approved contracts. `.drift/config.toml` and all 3 contracts require explicit
 owner approval (`drift approve`) before release; agents never self-approve.
 
-## Contract Plan (3 Contracts / 30 Cases)
+## Contract Plan (4 Contracts / 38 Cases)
 
-All 3 contracts (10 cases each) use the typed `query-api@1` profile
+All 4 contracts use the typed `query-api@1` profile
 (`.drift/profiles/query-api@1.toml`), where:
 - Every case pins explicit inputs and concrete observable outputs (DRIFT 0.3
   canonical TOML forbids inline `#` comments: `DR-E004`);
@@ -16,17 +16,20 @@ All 3 contracts (10 cases each) use the typed `query-api@1` profile
   on success) and `then.category` records the canonical `base.errors.Code` name
   — never fragile diagnostic prose;
 - `query-plan` tests exercise ONLY `query.v`, `expr.v`, `plan.v`, `optimizer.v`,
-  and `query.columnar` (pure `eval_expr` + `Plan` + `Optimizer`), while
-  `query-exec` tests exercise full end-to-end execution across `exec.v`,
-  `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, and `adapter.v`.
+  and `query.columnar` (pure `eval_expr` + `Plan` + `Optimizer`), `query-exec`
+  tests exercise end-to-end execution across `exec.v`, `filter_vec.v`, `pull.v`,
+  `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, and `adapter.v`, and
+  `query-arrowstream` tests exercise the Apache Arrow C Stream Interface in
+  `arrowstream/`.
 
 | Contract file | Surface | Code binding | Cases |
 |---|---|---|---:|
-| `.drift/contracts/query-columnar.toml` | `query.columnar` | `columnar/*.v`, `columnar/*.h` | 10 |
-| `.drift/contracts/query-plan.toml` | `query.plan` | `query.v`, `expr.v`, `plan.v`, `optimizer.v`, `query_plan_test.v`, `query_plan_laws_test.v` | 10 |
-| `.drift/contracts/query-exec.toml` | `query.exec` | `exec.v`, `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, `adapter.v`, `query_exec_test.v`, `query_exec_laws_test.v` | 10 |
+| `.drift/contracts/query-columnar.toml` | `query.columnar` | `columnar/*.v`, `columnar/*.h` | 11 |
+| `.drift/contracts/query-plan.toml` | `query.plan` | `query.v`, `expr.v`, `plan.v`, `optimizer.v`, `query_plan_test.v`, `query_plan_laws_test.v` | 11 |
+| `.drift/contracts/query-exec.toml` | `query.exec` | `exec.v`, `filter_vec.v`, `pull.v`, `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, `adapter.v`, `query_exec_test.v`, `query_exec_laws_test.v`, `query_pull_test.v` | 13 |
+| `.drift/contracts/query-arrowstream.toml` | `query.arrowstream` | `arrowstream/*.v`, `arrowstream/*.h` | 3 |
 
-## Case Scenario & Slot Mapping Registry (30 Cases)
+## Case Scenario & Slot Mapping Registry (38 Cases)
 
 ### `query-columnar` (10 cases)
 
@@ -40,6 +43,7 @@ All 3 contracts (10 cases each) use the typed `query-api@1` profile
 - **`arrow-invalid-abi-and-released-fails-closed`:** `import_arrow_batch` with nil pointer fails `error_code = "72112"` (`corrupt`); unsupported format `"tdD"` fails `int_output = 72113` leaving caller's valid release pointers untouched (`bool_output = true`); already-released struct (`release == NULL`) fails `int_secondary = 72114` (`err_arrow_released`).
 - **`batch-budget-rollback-and-single-lease-lifecycle`:** `BatchBuilder` against tight `base.resources.Budget` (`when.int_limit = 32` bytes) fails `error_code = "72109"` (`limit_exceeded`) leaving `int_output = budget.used() (0)`; second larger budget verifies `finish -> slice -> project -> export` charges once (`bool_output = true`) and returns `int_secondary = budget.used() (0)` only after the last owner is destroyed.
 - **`columnar-unset-policy-and-zero-value-rejected`:** `BatchConfig` with `nan_policy: .unset` fails `error_code = "72101"` (`invalid_input`), and zero-value `Batch{}.column[i64]("x")` fails `int_output = 72102`.
+- **`arrow-field-id-metadata-preserve-swapped-and-stripped`:** export sliced `(alpha:10, beta:42)` batch with NULLs and swap Arrow child order; `.preserve_required` restores canonical `text_output = "alpha:10,beta:42"` (`int_output = 10`, `int_secondary = 42`, `bool_output = true`); stripped child metadata fails `int_tertiary = 72112` keeping export live (`bool_secondary = true`).
 
 ### `query-plan` (10 cases)
 
@@ -53,6 +57,7 @@ All 3 contracts (10 cases each) use the typed `query-api@1` profile
 - **`plan-join-semantics-mismatch-and-duplicate-column`:** joining two plans with different `PlanSemantics` fails `error_code = "72001"` (`invalid_input`); joining two matching plans with overlapping column names and empty prefixes fails `int_output = 72006` (`err_duplicate_column`).
 - **`plan-sort-and-limit-validation`:** `sort` with `.unset` direction fails `error_code = "72001"`, `limit(-1, 5)` fails `int_output = 72001`, valid `sort -> limit` preserves `node_count() == int_secondary (3)`.
 - **`plan-unset-policy-and-zero-value-rejected`:** `optimize` with `OptimizerMode.unset` fails `error_code = "72001"` (`invalid_input`); zero-value `Plan{}.explain()` fails `int_output = 72002`.
+- **`optimizer-topn-pushdown-and-streaming-plan-classification`:** `scan_schema` starts streaming (`bool_output = true`, turns false after `sort`), `topn_pushdown: true` reports `int_output = 1` (`int_tertiary = 0` when disabled) while keeping `explain()` identical (`bool_secondary = true`), and `err_blocking_plan` is `int_secondary = 72021`.
 
 ### `query-exec` (10 cases)
 
@@ -66,3 +71,12 @@ All 3 contracts (10 cases each) use the typed `query-api@1` profile
 - **`spill-codec-and-dir-roundtrip-corrupt-and-cleanup`:** execute 12-row hash join under `.spill_memory_codec` and `.spill_to_dir` (`int_output = 12`, results match in-memory `bool_output = true`, temp dir has 0 residual files after `close()`/`destroy()` `bool_secondary = true`); bit-flip at `when.int_arg (20)` fails `int_secondary = 72015` and appending trailing junk bytes to a valid frame fails `int_tertiary = 72015`.
 - **`flow-channel-bridge-close-drop-and-fail-fast`:** (a) stream `when.samples = [1, 2, 3, 4, 5]` (`batch_size = when.int_limit (2)`) via `execute_to_channel(..., .close_on_finish)` into cap-4 channel, pull back via `ChannelBatchSource` into a second `Plan` -> `int_output = 5`, `items = [1, 2, 3, 4, 5]`; (b) `.drop_oldest` on cap-2 channel evicts `int_secondary = 1` batch with 0 leaks; (c) `.drop_newest` on cap-2 channel drops `int_tertiary = 1` batch with 0 leaks (`bool_output = true`); (d) `.fail_fast` on full cap-2 channel returns error and destroys unsent batch with 0 leaks (`bool_secondary = true`).
 - **`external-engine-arrow-adapter-typed-plan-and-schema-check`:** delegate supported `Filter` plan over `when.samples = [10, 25, 30]` to an external callback that inspects typed `PlanDescriptor` (`bool_output = true`), borrows Arrow inputs, and returns foreign result via `adopt_raw_arrow_export` -> `int_output = 2`, `items = [25, 30]`; delegating unsupported `Join` fails `int_secondary = 72018` (`err_unsupported`); returning wrong schema fails `int_tertiary = 72020` (`err_schema_mismatch`).
+- **`pull-cursor-lazy-limit-zero-blocking-and-close-once`:** 1000×256 source + `LIMIT 5` performs `int_output = 1` pull and 1 close (`items = [0, 1, 2, 3, 4]`, `bool_output = true`); `LIMIT 0` performs `int_secondary = 0` pulls and 1 close (`bool_secondary = true`); blocking `Sort` fails `int_tertiary = 72021` with 0 pulls.
+- **`filter-bitmask-three-valued-null-and-error-precedence`:** 9-row Kleene table for `NOT(a AND b)` with late-materialized `Filter -> Project` yields `items = [0, 1, 2, 3, 6]` (`int_output = 5`, `bool_output = true` matching scalar `eval_expr`); `FALSE AND (10/0 > 0)` short-circuits cleanly (`bool_secondary = true`); row-0 errors precede row-1 errors (`int_secondary = 72009`, reversed `int_tertiary = 72008`).
+- **`topn-stable-heap-multi-batch-and-reject-nan`:** multi-batch `Sort -> Limit(offset=1, count=5)` with `topn_pushdown: true` matches full sort bit-for-bit including global tie-break stability (`items = [2, 4, 6, 9, 0]`, `int_output = 5`, `bool_output = true`), succeeds under tight budget where full sort fails `int_secondary = 72014`, and rejects excluded non-key `NaN` under `LIMIT 0` with `int_tertiary = 72010` (`bool_secondary = true`).
+
+### `query-arrowstream` (3 cases)
+
+- **`arrowstream-export-import-roundtrip-and-field-ids`:** `export_source` + `import_arrow_stream_export(..., .preserve_required)` round-trips `int_output = 12` rows with `text_output = "id:10,temp:42"`, clean EOF (`bool_output = true`), single `close_fn` invocation (`int_secondary = 1`), and idempotent double release (`bool_secondary = true`).
+- **`arrowstream-independent-array-lifetime-and-into-source-ref`:** destroying stream and reader before reading/destroying `.zero_copy_adopt` batch preserves `items = [100, 101, 102, 103]` (`int_output = 4`, `bool_output = true`); bridging via `into_source_ref()` into `scan_schema -> Limit(0, 3) -> open_pull` pulls `int_secondary = 1` batch and closes once (`int_tertiary = 1`, `bool_secondary = true`).
+- **`arrowstream-abi-errors-and-released-fails-closed`:** nil stream fails `error_code = "72203"` (`corrupt`), released stream fails `int_output = 72204`, failing producer fails `int_secondary = 72205` with single source close (`bool_output = true`), and zero-value reader fails `int_tertiary = 72202`.

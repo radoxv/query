@@ -14,6 +14,15 @@ pub const arrow_alignment = u64(64)
 // max_columns bounds the number of columns in a single Batch.
 pub const max_columns = 4096
 
+// arrow_field_id_metadata_key is the ArrowSchema.metadata key carrying codec.schema FieldSpec.id.
+pub const arrow_field_id_metadata_key = 'radoxv.field_id.v1'
+
+// default_max_metadata_pairs bounds parsed ArrowSchema.metadata key-value pairs by default.
+pub const default_max_metadata_pairs = 64
+
+// default_max_metadata_bytes bounds total parsed ArrowSchema.metadata bytes by default.
+pub const default_max_metadata_bytes = 4096
+
 // Local stable error codes for module query.columnar (72100..72199).
 pub const err_invalid_config = 72101
 pub const err_uninitialized = 72102
@@ -54,6 +63,15 @@ pub enum ArrowImportPolicy {
 	unset
 	zero_copy_adopt
 	copy
+}
+
+// ArrowFieldIdPolicy controls how ArrowSchema.metadata radoxv.field_id.v1 is handled on import.
+// Zero value .unset fails closed.
+pub enum ArrowFieldIdPolicy {
+	unset
+	positional
+	preserve_if_present
+	preserve_required
 }
 
 // TextSlice is a read-only, non-owning, length-bounded UTF-8 slice view into a finalized
@@ -246,25 +264,31 @@ pub fn (c DictConfig) validate_string_dict() ! {
 	}
 }
 
-// ArrowImportConfig configures explicit row, byte, schema, ownership, and NaN limits
-// for Arrow C Data Interface import. Precondition: foreign Arrow arrays are trusted,
-// live, sufficiently sized in-process allocations.
+// ArrowImportConfig configures explicit row, byte, schema, ownership, metadata, and NaN limits
+// for Arrow C Data Interface import. Precondition: foreign Arrow arrays and metadata buffers
+// are trusted, live, sufficiently sized in-process allocations.
 pub struct ArrowImportConfig {
 pub:
-	policy        ArrowImportPolicy
-	nan_policy    NaNPolicy
-	max_rows      int
-	max_bytes     u64
-	schema_limits schema.SchemaLimits
+	policy             ArrowImportPolicy
+	nan_policy         NaNPolicy
+	max_rows           int
+	max_bytes          u64
+	schema_limits      schema.SchemaLimits
+	field_id_policy    ArrowFieldIdPolicy = .positional
+	max_metadata_pairs int                = default_max_metadata_pairs
+	max_metadata_bytes int                = default_max_metadata_bytes
 }
 
 // validate verifies all ArrowImportConfig policies and bounds are explicitly set.
 pub fn (c ArrowImportConfig) validate() ! {
-	if c.policy == .unset || c.nan_policy == .unset {
+	if c.policy == .unset || c.nan_policy == .unset || c.field_id_policy == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'arrow import policies must not be unset')
 	}
 	if c.max_rows <= 0 || c.max_bytes == 0 || c.max_bytes > u64(max_int) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'arrow import row/byte limits must be positive')
+	}
+	if c.max_metadata_pairs <= 0 || c.max_metadata_bytes <= 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'arrow import metadata limits must be positive')
 	}
 	c.schema_limits.validate() or {
 		errors.destroy_error(err)

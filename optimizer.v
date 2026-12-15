@@ -12,6 +12,7 @@ pub:
 	projection_pushdown bool
 	filter_fusion       bool
 	constant_folding    bool
+	topn_pushdown       bool
 }
 
 // validate rejects OptimizerMode.unset.
@@ -26,12 +27,14 @@ pub fn (c OptimizerConfig) validate() ! {
 // - projections_pruned: number of unused scan columns eliminated
 // - filters_fused: number of adjacent Filter nodes merged into one short-circuit Filter
 // - constants_folded: number of pure non-throwing constant sub-expressions folded
+// - topn_fused: number of Limit-over-Sort pairs enabled for bounded stable Top-N execution
 pub struct OptimizerReport {
 pub:
 	predicates_pushed  int
 	projections_pruned int
 	filters_fused      int
 	constants_folded   int
+	topn_fused         int
 }
 
 fn str_in_slice(s string, arr []string) bool {
@@ -589,6 +592,16 @@ fn run_projection_pushdown_node(mut opt Plan, idx int, needed []string, mut prun
 			for i in 0 .. opt.nodes[idx].sort_keys.len {
 				append_unique_str(mut child_need, opt.nodes[idx].sort_keys[i].column)
 			}
+			// Under .reject_nan, Sort validates all float columns (key and non-key) for parity
+			// with unoptimized full sort; retain every f32/f64 input column.
+			if opt.cfg.semantics.nan_policy == .reject_nan {
+				for i := 0; i < fc; i++ {
+					fv := opt.nodes[c_idx].out_schema.field_at(i) or { continue }
+					if fv.kind == .f32_t || fv.kind == .f64_t {
+						append_unique_str(mut child_need, fv.name)
+					}
+				}
+			}
 			run_projection_pushdown_node(mut opt, c_idx, child_need, mut pruned)
 		}
 		.node_limit {
@@ -708,6 +721,31 @@ fn refresh_out_schemas_after_projection(mut opt Plan, idx int) ! {
 	}
 }
 
+fn run_topn_pushdown(mut opt Plan) int {
+	n := opt.nodes.len
+	if n == 0 || opt.root_idx < 0 || opt.root_idx >= n {
+		return 0
+	}
+	mut vis := []bool{len: n, init: false}
+	defer {
+		unsafe { vis.free() }
+	}
+	mark_reachable_nodes(opt.nodes, opt.root_idx, mut vis)
+	mut fused := 0
+	for i := 0; i < n; i++ {
+		if !vis[i] || opt.nodes[i].kind != .node_limit {
+			continue
+		}
+		c_idx := opt.nodes[i].left
+		if c_idx >= 0 && c_idx < n && opt.nodes[c_idx].kind == .node_sort
+			&& !opt.nodes[i].topn_enabled {
+			opt.nodes[i].topn_enabled = true
+			fused++
+		}
+	}
+	return fused
+}
+
 // optimize returns an independent optimized Plan without mutating plan.
 pub fn optimize(plan &Plan, cfg OptimizerConfig) !Plan {
 	opt, _ := optimize_with_report(plan, cfg)!
@@ -757,6 +795,10 @@ pub fn optimize_with_report(plan &Plan, cfg OptimizerConfig) !(Plan, OptimizerRe
 		refresh_out_schemas_after_projection(mut opt, opt.root_idx)!
 	}
 	compact_plan_nodes(mut opt)
+	mut topn_fused := 0
+	if cfg.topn_pushdown {
+		topn_fused = run_topn_pushdown(mut opt)
+	}
 	opt.optimized = true
 	ok = true
 	if plan.has_source {
@@ -768,5 +810,6 @@ pub fn optimize_with_report(plan &Plan, cfg OptimizerConfig) !(Plan, OptimizerRe
 		projections_pruned: pruned
 		filters_fused:      fused
 		constants_folded:   folded
+		topn_fused:         topn_fused
 	}
 }

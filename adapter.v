@@ -79,8 +79,8 @@ pub fn execute_with_engine(mut ctx bctx.Context, plan &Plan, eng ExternalEngineR
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized plan')
 	}
 	check_ctx_ready(&ctx)!
-	if plan.has_source {
-		return errors.new_literal(err_unsupported, .unsupported, 'external engine adapter does not support scan_source')
+	if plan.has_source || plan.has_unbound_schema {
+		return errors.new_literal(err_unsupported, .unsupported, 'external engine adapter does not support source-backed plans')
 	}
 	for i in 0 .. plan.nodes.len {
 		node := &plan.nodes[i]

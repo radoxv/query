@@ -135,6 +135,20 @@ then.error_code = "72101"
 then.category = "invalid_input"
 then.int_output = 72102
 
+[cases.arrow-field-id-metadata-preserve-swapped-and-stripped]
+at = ["unit"]
+writes = []
+when.operation = "arrow_field_id_metadata"
+when.samples = [10, 42]
+then.ok = true
+then.error_code = ""
+then.int_output = 10
+then.int_secondary = 42
+then.int_tertiary = 72112
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "alpha:10,beta:42"
+
 [approval]
 behavior_ref = "dr2b:f6eed8c87347"
 assurance_ref = "dr2a:878ba4d61a61"

@@ -6,11 +6,53 @@ import codec.schema
 import collections.hash
 import drift_v
 import flow
+import math
 import os
 import query
 import query.columnar
 import time
 import x.json2
+
+struct DExecPullSrc {
+mut:
+	sch       schema.Schema
+	total     int
+	batch_len int
+	pulled    int
+	closed    int
+}
+
+fn d_exec_pull_cb(mut ctx bctx.Context, user_data voidptr) !query.PullBatch {
+	_ = ctx
+	mut st := unsafe { &DExecPullSrc(user_data) }
+	if st.pulled >= st.total {
+		return query.PullBatch{
+			has_batch: false
+		}
+	}
+	mut bb := columnar.new_batch_builder(&st.sch, columnar.BatchConfig{
+		max_rows:   st.batch_len
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bb.destroy()
+	}
+	start := st.pulled * st.batch_len
+	for r in 0 .. st.batch_len {
+		bb.append_i64(0, i64(start + r))!
+	}
+	b := bb.finish()!
+	st.pulled++
+	return query.PullBatch{
+		batch:     b
+		has_batch: true
+	}
+}
+
+fn d_exec_close_cb(user_data voidptr) {
+	mut st := unsafe { &DExecPullSrc(user_data) }
+	st.closed++
+}
 
 fn d_exec_when_int_list(ctx &drift_v.DriftContext, case_id string, key string) ![]int {
 	raw := ctx.when_any(case_id, key)!
@@ -1196,6 +1238,505 @@ fn run_query_exec_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'pull_cursor_lazy_and_blocking' {
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			mut s := d_exec_make_id_schema(.required)!
+			defer {
+				s.destroy()
+			}
+			// 1) 1000 x 256 source + LIMIT 5 -> 1 pull + 1 close.
+			mut st1 := DExecPullSrc{
+				sch:       d_exec_make_id_schema(.required)!
+				total:     1000
+				batch_len: 256
+			}
+			defer {
+				st1.sch.destroy()
+			}
+			mut p1 := query.scan_schema(&s, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p1.destroy()
+			}
+			p1.limit(0, lim)!
+			src1 := query.new_source_ref(d_exec_pull_cb, d_exec_close_cb, voidptr(&st1))!
+			mut c1 := p1.open_pull(mut bg, src1, d_exec_cfg(256))!
+			defer {
+				c1.destroy()
+			}
+			items_out = []json2.Any{cap: lim}
+			for {
+				mut pb := c1.next(mut bg)!
+				if !pb.has_batch {
+					break
+				}
+				iv := pb.batch.column[i64]('id')!
+				for r in 0 .. pb.batch.row_count() {
+					v, _ := iv.at(r)!
+					items_out << json2.Any(v)
+				}
+				pb.batch.destroy()
+			}
+			c1.destroy()
+			int_out = i64(st1.pulled)
+			bool_out = st1.closed == 1 && items_out.len == lim
+
+			// 2) LIMIT 0 -> 0 pulls + 1 close.
+			mut st0 := DExecPullSrc{
+				sch:       d_exec_make_id_schema(.required)!
+				total:     50
+				batch_len: 64
+			}
+			defer {
+				st0.sch.destroy()
+			}
+			mut p0 := query.scan_schema(&s, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p0.destroy()
+			}
+			p0.limit(0, 0)!
+			src0 := query.new_source_ref(d_exec_pull_cb, d_exec_close_cb, voidptr(&st0))!
+			mut c0 := p0.open_pull(mut bg, src0, d_exec_cfg(64))!
+			pb0 := c0.next(mut bg)!
+			c0.destroy()
+			int_sec = i64(st0.pulled)
+			bool_sec = !pb0.has_batch && st0.closed == 1
+
+			// 3) Blocking Sort -> err_blocking_plan (72021) with 0 pulls.
+			mut st_blk := DExecPullSrc{
+				sch:       d_exec_make_id_schema(.required)!
+				total:     10
+				batch_len: 16
+			}
+			defer {
+				st_blk.sch.destroy()
+			}
+			mut pb_plan := query.scan_schema(&s, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				pb_plan.destroy()
+			}
+			sk := [query.SortKey{ column: 'id', direction: .asc, nulls: .nulls_last }]
+			defer {
+				unsafe { sk.free() }
+			}
+			pb_plan.sort(sk)!
+			src_blk := query.new_source_ref(d_exec_pull_cb, d_exec_close_cb, voidptr(&st_blk))!
+			if mut cb_blk := pb_plan.open_pull(mut bg, src_blk, d_exec_cfg(16)) {
+				cb_blk.destroy()
+			} else {
+				int_ter = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = bool_sec && st_blk.pulled == 0
+		}
+		'filter_bitmask_three_valued_precedence' {
+			// 9-row table over all (a, b) in {F, T, NULL}^2: NOT(a AND b) keeps [0, 1, 2, 3, 6].
+			fields := [
+				schema.FieldSpec{ id: 1, name: 'id', kind: .i64_t, requirement: .required },
+				schema.FieldSpec{ id: 2, name: 'a', kind: .bool_t, requirement: .optional },
+				schema.FieldSpec{ id: 3, name: 'b', kind: .bool_t, requirement: .optional },
+			]
+			defer {
+				unsafe { fields.free() }
+			}
+			mut s := schema.new_schema('d_ac50', schema.SchemaVersion{ major: 1 }, fields,
+				schema.SchemaLimits{ max_fields: 8, max_name_bytes: 16 })!
+			defer {
+				s.destroy()
+			}
+			mut bb := columnar.new_batch_builder(&s, columnar.BatchConfig{
+				max_rows:   9
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb.destroy()
+			}
+			mut rid := i64(0)
+			for av in 0 .. 3 {
+				for bv in 0 .. 3 {
+					bb.append_i64(0, rid)!
+					if av == 2 {
+						bb.append_null(1)!
+					} else {
+						bb.append_bool(1, av == 1)!
+					}
+					if bv == 2 {
+						bb.append_null(2)!
+					} else {
+						bb.append_bool(2, bv == 1)!
+					}
+					rid++
+				}
+			}
+			mut b := bb.finish()!
+			defer {
+				b.destroy()
+			}
+			mut eb := query.new_expr_builder(query.ExprBuilderConfig{ max_nodes: 16, max_depth: 8 })!
+			defer {
+				eb.destroy()
+			}
+			ca := eb.col('a')!
+			cb := eb.col('b')!
+			ab := eb.and(ca, cb)!
+			nab := eb.not(ab)!
+			mut pred := eb.build(nab)!
+			defer {
+				pred.destroy()
+			}
+			mut p := query.scan_batch(&b, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p.destroy()
+			}
+			p.filter(&pred)!
+			proj := ['id']
+			defer {
+				unsafe { (&array(&proj)).free() }
+			}
+			p.project(proj)!
+			mut res := p.collect(mut bg, d_exec_cfg(9))!
+			defer {
+				res.destroy()
+			}
+			int_out = i64(res.row_count())
+			iv := res.column[i64]('id')!
+			items_out = []json2.Any{cap: res.row_count()}
+			for r in 0 .. res.row_count() {
+				v, _ := iv.at(r)!
+				items_out << json2.Any(v)
+			}
+			// Compare against scalar eval_expr oracle.
+			mut sc := query.eval_expr(&pred, &b, query.PlanSemantics{
+				nan_policy:      .ieee_754
+				overflow_policy: .checked_error
+			})!
+			defer {
+				sc.destroy()
+			}
+			sbv := sc.bool_column_at(0)!
+			mut sc_cnt := 0
+			for r in 0 .. 9 {
+				v, valid := sbv.at(r)!
+				if valid && v {
+					sc_cnt++
+				}
+			}
+			bool_out = sc_cnt == res.row_count()
+
+			// Short-circuit + first-error precedence across rows.
+			efields := [
+				schema.FieldSpec{ id: 1, name: 'k', kind: .bool_t, requirement: .optional },
+				schema.FieldSpec{ id: 2, name: 'x', kind: .i64_t, requirement: .required },
+				schema.FieldSpec{ id: 3, name: 'z', kind: .i64_t, requirement: .required },
+			]
+			defer {
+				unsafe { efields.free() }
+			}
+			mut es := schema.new_schema('d_ac50_e', schema.SchemaVersion{ major: 1 }, efields,
+				schema.SchemaLimits{ max_fields: 8, max_name_bytes: 16 })!
+			defer {
+				es.destroy()
+			}
+			mut eb2 := query.new_expr_builder(query.ExprBuilderConfig{ max_nodes: 32, max_depth: 8 })!
+			defer {
+				eb2.destroy()
+			}
+			ek := eb2.col('k')!
+			ex := eb2.col('x')!
+			ez := eb2.col('z')!
+			c10 := eb2.lit_i64(10)!
+			c1 := eb2.lit_i64(1)!
+			c0 := eb2.lit_i64(0)!
+			div_gt := eb2.gt(eb2.div(c10, ex)!, c0)!
+			add_gt := eb2.gt(eb2.add(ez, c1)!, c0)!
+			mut e_sc := eb2.build(eb2.and(ek, div_gt)!)!
+			mut e_pr := eb2.build(eb2.and(add_gt, div_gt)!)!
+			defer {
+				e_sc.destroy()
+				e_pr.destroy()
+			}
+
+			// FALSE AND (10/0 > 0) short-circuits cleanly.
+			mut bb_sc := columnar.new_batch_builder(&es, columnar.BatchConfig{
+				max_rows:   2
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb_sc.destroy()
+			}
+			bb_sc.append_bool(0, false)!
+			bb_sc.append_i64(1, 0)!
+			bb_sc.append_i64(2, 1)!
+			mut b_sc := bb_sc.finish()!
+			defer {
+				b_sc.destroy()
+			}
+			mut p_sc := query.scan_batch(&b_sc, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p_sc.destroy()
+			}
+			p_sc.filter(&e_sc)!
+			mut r_sc := p_sc.collect(mut bg, d_exec_cfg(4))!
+			bool_sec = r_sc.row_count() == 0
+			r_sc.destroy()
+
+			// Precedence order 1: row 0 div-by-zero, row 1 overflow -> 72009.
+			mut bb_p1 := columnar.new_batch_builder(&es, columnar.BatchConfig{
+				max_rows:   2
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb_p1.destroy()
+			}
+			bb_p1.append_bool(0, true)!
+			bb_p1.append_i64(1, 0)!
+			bb_p1.append_i64(2, 5)!
+			bb_p1.append_bool(0, true)!
+			bb_p1.append_i64(1, 2)!
+			bb_p1.append_i64(2, max_i64)!
+			mut b_p1 := bb_p1.finish()!
+			defer {
+				b_p1.destroy()
+			}
+			mut p_p1 := query.scan_batch(&b_p1, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p_p1.destroy()
+			}
+			p_p1.filter(&e_pr)!
+			if mut out1 := p_p1.collect(mut bg, d_exec_cfg(4)) {
+				out1.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Precedence order 2: row 0 overflow, row 1 div-by-zero -> 72008.
+			mut bb_p2 := columnar.new_batch_builder(&es, columnar.BatchConfig{
+				max_rows:   2
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb_p2.destroy()
+			}
+			bb_p2.append_bool(0, true)!
+			bb_p2.append_i64(1, 2)!
+			bb_p2.append_i64(2, max_i64)!
+			bb_p2.append_bool(0, true)!
+			bb_p2.append_i64(1, 0)!
+			bb_p2.append_i64(2, 5)!
+			mut b_p2 := bb_p2.finish()!
+			defer {
+				b_p2.destroy()
+			}
+			mut p_p2 := query.scan_batch(&b_p2, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p_p2.destroy()
+			}
+			p_p2.filter(&e_pr)!
+			if mut out2 := p_p2.collect(mut bg, d_exec_cfg(4)) {
+				out2.destroy()
+			} else {
+				int_ter = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'topn_stable_heap_parity' {
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			fields := [
+				schema.FieldSpec{ id: 1, name: 'id', kind: .i64_t, requirement: .required },
+				schema.FieldSpec{ id: 2, name: 'k1', kind: .i64_t, requirement: .optional },
+				schema.FieldSpec{ id: 3, name: 'other_f', kind: .f64_t, requirement: .optional },
+			]
+			defer {
+				unsafe { fields.free() }
+			}
+			mut s := schema.new_schema('d_ac51', schema.SchemaVersion{ major: 1 }, fields,
+				schema.SchemaLimits{ max_fields: 8, max_name_bytes: 16 })!
+			defer {
+				s.destroy()
+			}
+			// Batch 0: ids 0..4, k1 = [2, NULL, 1, 2, 1]
+			mut bb0 := columnar.new_batch_builder(&s, columnar.BatchConfig{
+				max_rows:   5
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb0.destroy()
+			}
+			bb0.append_i64(0, 0)!
+			bb0.append_i64(1, 2)!
+			bb0.append_f64(2, 1.0)!
+			bb0.append_i64(0, 1)!
+			bb0.append_null(1)!
+			bb0.append_f64(2, 2.0)!
+			bb0.append_i64(0, 2)!
+			bb0.append_i64(1, 1)!
+			bb0.append_f64(2, 3.0)!
+			bb0.append_i64(0, 3)!
+			bb0.append_i64(1, 2)!
+			bb0.append_f64(2, 4.0)!
+			bb0.append_i64(0, 4)!
+			bb0.append_i64(1, 1)!
+			bb0.append_f64(2, 5.0)!
+			mut b0 := bb0.finish()!
+			defer {
+				b0.destroy()
+			}
+			// Batch 1: ids 5..9, k1 = [NULL, 1, 2, 0, 1]
+			mut bb1 := columnar.new_batch_builder(&s, columnar.BatchConfig{
+				max_rows:   5
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb1.destroy()
+			}
+			bb1.append_i64(0, 5)!
+			bb1.append_null(1)!
+			bb1.append_f64(2, 6.0)!
+			bb1.append_i64(0, 6)!
+			bb1.append_i64(1, 1)!
+			bb1.append_f64(2, 7.0)!
+			bb1.append_i64(0, 7)!
+			bb1.append_i64(1, 2)!
+			bb1.append_f64(2, 8.0)!
+			bb1.append_i64(0, 8)!
+			bb1.append_i64(1, 0)!
+			bb1.append_f64(2, 9.0)!
+			bb1.append_i64(0, 9)!
+			bb1.append_i64(1, 1)!
+			bb1.append_f64(2, 10.0)!
+			mut b1 := bb1.finish()!
+			defer {
+				b1.destroy()
+			}
+			ptrs := [&b0, &b1]
+			defer {
+				unsafe { ptrs.free() }
+			}
+			skeys := [
+				query.SortKey{ column: 'k1', direction: .asc, nulls: .nulls_last },
+			]
+			defer {
+				unsafe { skeys.free() }
+			}
+			mut p := query.scan_batches(ptrs, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p.destroy()
+			}
+			p.sort(skeys)!
+			p.limit(1, lim)!
+			mut opt := query.optimize(&p, query.OptimizerConfig{
+				mode:          .enabled
+				topn_pushdown: true
+			})!
+			defer {
+				opt.destroy()
+			}
+			mut full_res := p.collect(mut bg, d_exec_cfg(8))!
+			defer {
+				full_res.destroy()
+			}
+			mut topn_res := opt.collect(mut bg, d_exec_cfg(8))!
+			defer {
+				topn_res.destroy()
+			}
+			int_out = i64(topn_res.row_count())
+			mut eq_all := topn_res.row_count() == full_res.row_count()
+			items_out = []json2.Any{cap: topn_res.row_count()}
+			for r in 0 .. topn_res.row_count() {
+				id1, _ := full_res.column[i64]('id')!.at(r)!
+				id2, _ := topn_res.column[i64]('id')!.at(r)!
+				if id1 != id2 {
+					eq_all = false
+				}
+				items_out << json2.Any(id2)
+			}
+			bool_out = eq_all
+
+			// Tight budget on 200-row batch: full sort (>8 KB) fails 72014 while Top-N (<4 KB) succeeds.
+			mut bb_big := columnar.new_batch_builder(&s, columnar.BatchConfig{
+				max_rows:   200
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb_big.destroy()
+			}
+			for r in 0 .. 200 {
+				bb_big.append_i64(0, i64(r))!
+				bb_big.append_i64(1, i64(200 - r))!
+				bb_big.append_f64(2, f64(r))!
+			}
+			mut b_big := bb_big.finish()!
+			defer {
+				b_big.destroy()
+			}
+			mut p_big := query.scan_batch(&b_big, d_exec_plan_cfg(.ieee_754))!
+			defer {
+				p_big.destroy()
+			}
+			p_big.sort(skeys)!
+			p_big.limit(0, lim)!
+			mut opt_big := query.optimize(&p_big, query.OptimizerConfig{
+				mode:          .enabled
+				topn_pushdown: true
+			})!
+			defer {
+				opt_big.destroy()
+			}
+			tight := query.ExecConfig{
+				batch_size:          8
+				memory_budget_bytes: 5120
+				spill_policy:        .forbid_spill
+				hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+			}
+			if mut fr := p_big.collect(mut bg, tight) {
+				fr.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut tr := opt_big.collect(mut bg, tight)!
+			tight_ok := tr.row_count() == lim
+			tr.destroy()
+
+			// .reject_nan parity on excluded non-key float column under LIMIT 0 -> 72010.
+			mut bbn := columnar.new_batch_builder(&s, columnar.BatchConfig{
+				max_rows:   2
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bbn.destroy()
+			}
+			bbn.append_i64(0, 1)!
+			bbn.append_i64(1, 1)!
+			bbn.append_f64(2, 1.0)!
+			bbn.append_i64(0, 2)!
+			bbn.append_i64(1, 99)!
+			bbn.append_f64(2, math.nan())!
+			mut bn := bbn.finish()!
+			defer {
+				bn.destroy()
+			}
+			mut pn := query.scan_batch(&bn, d_exec_plan_cfg(.reject_nan))!
+			defer {
+				pn.destroy()
+			}
+			pn.sort(skeys)!
+			pn.limit(0, 0)!
+			mut opt_n := query.optimize(&pn, query.OptimizerConfig{
+				mode:          .enabled
+				topn_pushdown: true
+			})!
+			defer {
+				opt_n.destroy()
+			}
+			if mut rn := opt_n.collect(mut bg, d_exec_cfg(4)) {
+				rn.destroy()
+			} else {
+				int_ter = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = tight_ok
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -1247,6 +1788,9 @@ fn test_query_exec_contract() ! {
 		'spill-codec-and-dir-roundtrip-corrupt-and-cleanup',
 		'flow-channel-bridge-close-drop-and-fail-fast',
 		'external-engine-arrow-adapter-typed-plan-and-schema-check',
+		'pull-cursor-lazy-limit-zero-blocking-and-close-once',
+		'filter-bitmask-three-valued-null-and-error-precedence',
+		'topn-stable-heap-multi-batch-and-reject-nan',
 	]
 	defer {
 		unsafe { cases.free() }

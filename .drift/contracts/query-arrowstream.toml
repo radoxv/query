@@ -1,0 +1,53 @@
+drift = "0.3"
+id = "query-arrowstream"
+intent = "Verify Apache Arrow C Stream Interface export and import in query.arrowstream: PullCursor/SourceRef/Batch streaming with preserved field_id metadata, clean EOF signaling (release == NULL), independent ref-counted ArrowArray lifetimes outliving stream teardown, into_source_ref lazy early-stop with exactly-once source close, NUL-terminated get_last_error propagation, idempotent release/destroy, and fail-closed ABI validation."
+
+[use]
+profile = "query-api@1"
+
+[scope]
+surface = "query.arrowstream"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["arrowstream/*.v", "arrowstream/*.h"]
+
+[cases.arrowstream-export-import-roundtrip-and-field-ids]
+at = ["unit"]
+writes = []
+when.operation = "arrowstream_roundtrip_field_ids"
+then.ok = true
+then.error_code = ""
+then.int_output = 12
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "id:10,temp:42"
+
+[cases.arrowstream-independent-array-lifetime-and-into-source-ref]
+at = ["unit"]
+writes = []
+when.operation = "arrowstream_independent_lifetime"
+when.int_limit = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 1
+then.int_tertiary = 1
+then.bool_output = true
+then.bool_secondary = true
+then.items = [100, 101, 102, 103]
+
+[cases.arrowstream-abi-errors-and-released-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "arrowstream_abi_errors"
+then.ok = false
+then.error_code = "72203"
+then.category = "corrupt"
+then.int_output = 72204
+then.int_secondary = 72205
+then.int_tertiary = 72202
+then.bool_output = true

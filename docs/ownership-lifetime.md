@@ -11,10 +11,11 @@ under both default GC and `-gc none`.
   - `query.columnar`: `Column[T]`, `BoolColumn`, `StringColumn`, `BytesColumn`,
     `BatchBuilder`, `Batch`, `Selection`, `StringDictionary`, `IntDictionary`,
     `ArrowBatchExport`.
-  - `query`: `ExprBuilder`, `Expr`, `Plan`, `BatchCursor`, `AggState`,
+  - `query`: `ExprBuilder`, `Expr`, `Plan`, `BatchCursor`, `PullCursor`, `AggState`,
     `SpillStore`, `Scalar` (only when `is_owned()` — literal scalars constructed
     via `scalar_*` allocate 0 heap bytes, while `AggState.finalize()` may return
     an owned string scalar whose `destroy()` frees it safely and idempotently).
+  - `query.arrowstream`: `ArrowStreamExport`, `ArrowStreamReader`.
 - **Idempotence invariant:** Calling `destroy()` / `close()` / `release()`
   repeatedly (`N >= 2` times) on any owned object or on a zero-valued struct
   must be a safe no-op with zero double-free or UAF.
@@ -70,7 +71,22 @@ liveness. Callers requiring data beyond the owner's lifetime must call
   keep `ChannelBatchSource` alive until all plans/cursors reading it finish,
   then call `destroy()` idempotently.
 - `scan_source` plans are explicitly **single-execution**: `Plan.clone()`
-  returns `err_unsupported` and a second `execute()` returns `err_closed`.
+  returns `err_unsupported` and a second `execute()` or `execute_pull()` returns
+  `err_closed`.
+- `scan_schema` plans are **source-neutral** (cloneable and optimizable) and
+  bind a `query.SourceRef` per `Plan.open_pull(mut ctx, src, cfg)` call.
+  `open_pull` rejects already-bound `scan_batch`/`scan_source` plans with
+  `err_invalid_config` and rejects blocking plans (`Sort`/`Join`/`Aggregate`)
+  with `err_blocking_plan` (`72021`) without pulling or closing `src`. Once
+  `open_pull` succeeds, `PullCursor` owns `src` and invokes `close_fn` exactly
+  once across EOF, `LIMIT 0`, cancellation, deadline, runtime error, `close()`,
+  or `destroy()`.
+- `query.arrowstream` (`ArrowStreamExport` / `ArrowStreamReader`): each exported
+  or adopted `ArrowArray` owns independent atomic `ColBlock` refcounts, so
+  releasing or destroying the `ArrowArrayStream` before reading and destroying
+  already-yielded `Batch` handles is safe and race-free. `ArrowStreamReader.into_source_ref()`
+  transfers stream ownership into a `query.SourceRef` whose `close_fn` releases
+  the stream exactly once.
 
 ## 3. Arrow C Data Interface ABI & Lifetime Contract
 

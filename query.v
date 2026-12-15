@@ -12,7 +12,7 @@ import math
 import query.columnar
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.0'
+pub const version = '0.2.0'
 
 // RecordBatch is the canonical semantic alias for columnar.Batch.
 pub type RecordBatch = columnar.Batch
@@ -38,6 +38,7 @@ pub const err_closed = 72017
 pub const err_unsupported = 72018
 pub const err_engine_failed = 72019
 pub const err_schema_mismatch = 72020
+pub const err_blocking_plan = 72021
 
 // NaNComparePolicy selects float comparison and sort NaN semantics. Zero value .unset fails closed.
 pub enum NaNComparePolicy {
@@ -549,7 +550,7 @@ fn clone_schema_exact(s &schema.Schema) !schema.Schema {
 	}
 }
 
-fn derive_sequential_schema(name string, specs []schema.FieldSpec) !schema.Schema {
+fn derive_sequential_schema_ver(name string, ver schema.SchemaVersion, specs []schema.FieldSpec) !schema.Schema {
 	n := specs.len
 	mut max_name_len := name.len
 	if max_name_len < 1 {
@@ -574,13 +575,17 @@ fn derive_sequential_schema(name string, specs []schema.FieldSpec) !schema.Schem
 	}
 	max_f := if n > 0 { n } else { 1 }
 	schema_name := if name != '' { name } else { 'derived' }
-	return schema.new_schema(schema_name, schema.SchemaVersion{ major: 1 }, seq, schema.SchemaLimits{
+	return schema.new_schema(schema_name, ver, seq, schema.SchemaLimits{
 		max_fields:     max_f
 		max_name_bytes: max_name_len
 	}) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_schema_mismatch, .invalid_input, 'derived schema creation failed')
 	}
+}
+
+fn derive_sequential_schema(name string, specs []schema.FieldSpec) !schema.Schema {
+	return derive_sequential_schema_ver(name, schema.SchemaVersion{ major: 1 }, specs)
 }
 
 fn alloc_slot[T]() !&T {
