@@ -722,6 +722,122 @@ fn run_query_columnar_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'arrow_field_id_metadata' {
+			samples := d_col_when_int_list(&ctx, case_id, 'samples')!
+			defer {
+				unsafe { samples.free() }
+			}
+			id0 := u32(samples[0])
+			id1 := u32(samples[1])
+			fields := [
+				schema.FieldSpec{
+					id:          id0
+					name:        'alpha'
+					kind:        .i64_t
+					requirement: .required
+				},
+				schema.FieldSpec{
+					id:          id1
+					name:        'beta'
+					kind:        .f64_t
+					requirement: .optional
+				},
+			]
+			defer {
+				unsafe { fields.free() }
+			}
+			mut s := schema.new_schema('meta_ids', schema.SchemaVersion{ major: 1 }, fields,
+				schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+			defer {
+				s.destroy()
+			}
+			mut bb := columnar.new_batch_builder(&s, columnar.BatchConfig{
+				max_rows:   4
+				nan_policy: .allow_nan
+			})!
+			defer {
+				bb.destroy()
+			}
+			bb.append_i64(0, 100)!
+			bb.append_f64(1, 1.5)!
+			bb.append_i64(0, 200)!
+			bb.append_null(1)!
+			bb.append_i64(0, 300)!
+			bb.append_f64(1, 3.5)!
+			mut full := bb.finish()!
+			defer {
+				full.destroy()
+			}
+			mut sl := full.slice(1, 2)!
+			defer {
+				sl.destroy()
+			}
+			mut exp := columnar.export_arrow_batch(&sl)!
+			defer {
+				exp.release()
+			}
+			// Swap Arrow children so child 0 carries id1 (42) and child 1 carries id0 (10).
+			mut rs := exp.raw_schema()!
+			mut ra := exp.raw_array()!
+			unsafe {
+				c0s := rs.children[0]
+				c1s := rs.children[1]
+				rs.children[0] = c1s
+				rs.children[1] = c0s
+				c0a := ra.children[0]
+				c1a := ra.children[1]
+				ra.children[0] = c1a
+				ra.children[1] = c0a
+			}
+			mut imp := columnar.import_arrow_export(mut exp, columnar.ArrowImportConfig{
+				policy:          .zero_copy_adopt
+				nan_policy:      .allow_nan
+				max_rows:        16
+				max_bytes:       1 << 16
+				schema_limits:   schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+				field_id_policy: .preserve_required
+			})!
+			defer {
+				imp.destroy()
+			}
+			f0 := imp.field_at(0)!
+			f1 := imp.field_at(1)!
+			int_out = i64(f0.id)
+			int_sec = i64(f1.id)
+			text_out = '${f0.name}:${f0.id},${f1.name}:${f1.id}'
+			a0, oka0 := imp.column_at[i64](0)!.at(0)!
+			_, okb0 := imp.column_at[f64](1)!.at(0)!
+			b1, okb1 := imp.column_at[f64](1)!.at(1)!
+			bool_out = oka0 && a0 == 200 && !okb0 && okb1 && b1 == 3.5
+
+			// Strip metadata on child 0 -> .preserve_required fails closed with 72112 keeping export live.
+			mut exp2 := columnar.export_arrow_batch(&sl)!
+			defer {
+				exp2.release()
+			}
+			mut rs2 := exp2.raw_schema()!
+			unsafe {
+				mut cs0 := rs2.children[0]
+				if cs0.metadata != nil {
+					free(voidptr(cs0.metadata))
+					cs0.metadata = nil
+				}
+			}
+			if mut bad := columnar.import_arrow_export(mut exp2, columnar.ArrowImportConfig{
+				policy:          .copy
+				nan_policy:      .allow_nan
+				max_rows:        16
+				max_bytes:       1 << 16
+				schema_limits:   schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+				field_id_policy: .preserve_required
+			}) {
+				bad.destroy()
+			} else {
+				int_ter = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = exp2.is_valid()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -773,6 +889,7 @@ fn test_query_columnar_contract() ! {
 		'arrow-invalid-abi-and-released-fails-closed',
 		'batch-budget-rollback-and-single-lease-lifecycle',
 		'columnar-unset-policy-and-zero-value-rejected',
+		'arrow-field-id-metadata-preserve-swapped-and-stripped',
 	]
 	defer {
 		unsafe { cases.free() }

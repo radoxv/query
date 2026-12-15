@@ -49,6 +49,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'codec.schema',
         'kernels.bytes',
         'math',
+        'math.bits',
         'sync.stdatomic',
     },
     'query': {
@@ -60,12 +61,22 @@ ALLOWED_RUNTIME_IMPORTS = {
         'collections.bitset',
         'collections.hash',
         'kernels',
+        'kernels.bits',
         'kernels.stats',
         'codec',
         'codec.schema',
         'flow',
         'math',
+        'math.bits',
         'os',
+        'sync.stdatomic',
+    },
+    'query.arrowstream': {
+        'query',
+        'query.columnar',
+        'base.context',
+        'base.errors',
+        'codec.schema',
         'sync.stdatomic',
     },
 }
@@ -73,6 +84,7 @@ ALLOWED_RUNTIME_IMPORTS = {
 ALLOWED_ENTRYPOINT_IMPORTS = {
     'query',
     'query.columnar',
+    'query.arrowstream',
     'base.errors',
     'base.context',
     'base.resources',
@@ -80,11 +92,13 @@ ALLOWED_ENTRYPOINT_IMPORTS = {
     'collections.bitset',
     'collections.hash',
     'kernels',
+    'kernels.bits',
     'kernels.stats',
     'codec',
     'codec.schema',
     'flow',
     'math',
+    'math.bits',
     'os',
 }
 
@@ -109,7 +123,7 @@ FORBIDDEN_PREFIXES = (
     'log',
 )
 
-BARE_SUBMODULES = {'columnar'}
+BARE_SUBMODULES = {'columnar', 'arrowstream'}
 
 
 def root_module_name(root: Path) -> str:

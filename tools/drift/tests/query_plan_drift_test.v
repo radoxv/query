@@ -926,6 +926,57 @@ fn run_query_plan_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'optimizer_topn_and_streaming' {
+			mut s := d_plan_make_id_temp_schema()!
+			defer {
+				s.destroy()
+			}
+			mut sp := query.scan_schema(&s, d_plan_default_cfg())!
+			defer {
+				sp.destroy()
+			}
+			streaming_before := sp.is_streaming()
+			skeys := [
+				query.SortKey{
+					column:    'id'
+					direction: .asc
+					nulls:     .nulls_last
+				},
+			]
+			defer {
+				unsafe { skeys.free() }
+			}
+			sp.sort(skeys)!
+			sp.limit(0, 5)!
+			streaming_after := sp.is_streaming()
+			bool_out = streaming_before && !streaming_after
+
+			exp_before := sp.explain()!
+			defer {
+				unsafe { exp_before.free() }
+			}
+			mut opt_off, rep_off := query.optimize_with_report(&sp, query.OptimizerConfig{
+				mode:          .enabled
+				topn_pushdown: false
+			})!
+			opt_off.destroy()
+			int_ter = i64(rep_off.topn_fused)
+
+			mut opt_on, rep_on := query.optimize_with_report(&sp, query.OptimizerConfig{
+				mode:          .enabled
+				topn_pushdown: true
+			})!
+			defer {
+				opt_on.destroy()
+			}
+			exp_after := opt_on.explain()!
+			defer {
+				unsafe { exp_after.free() }
+			}
+			int_out = i64(rep_on.topn_fused)
+			int_sec = i64(query.err_blocking_plan)
+			bool_sec = exp_before == exp_after
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -977,6 +1028,7 @@ fn test_query_plan_contract() ! {
 		'plan-join-semantics-mismatch-and-duplicate-column',
 		'plan-sort-and-limit-validation',
 		'plan-unset-policy-and-zero-value-rejected',
+		'optimizer-topn-pushdown-and-streaming-plan-classification',
 	]
 	defer {
 		unsafe { cases.free() }

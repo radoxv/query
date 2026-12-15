@@ -11,7 +11,7 @@
 ## 1. Error Codes & Constants
 
 ```v
-pub const version = '0.1.0'
+pub const version = '0.2.0'
 pub type RecordBatch = columnar.Batch
 
 pub const err_invalid_config         = 72001 // .invalid_input
@@ -34,6 +34,7 @@ pub const err_closed                 = 72017 // .closed
 pub const err_unsupported            = 72018 // .unsupported
 pub const err_engine_failed          = 72019 // .internal
 pub const err_schema_mismatch        = 72020 // .conflict
+pub const err_blocking_plan          = 72021 // .unsupported
 ```
 
 ## 2. Explicit Policies & Unified `PlanSemantics`
@@ -113,7 +114,9 @@ Zero value `Scalar{}` has `ScalarKind.unset` and fails closed (`err_invalid_expr
   O(columns) atomic refcount holds on immutable input batches (safe even if
   caller destroys input batches immediately).
 - `scan_source(&schema, source, cfg) !Plan` — single-execution pull scan
-  (`Plan.clone()` returns `err_unsupported`; second `execute()` returns `err_closed`).
+  (`Plan.clone()` returns `err_unsupported`; second `execute()` or `execute_pull()` returns `err_closed`).
+- `scan_schema(&schema, cfg) !Plan` — source-neutral logical Plan for lazy streaming
+  via `Plan.open_pull(mut ctx, src, cfg)` (cloneable and optimizable; `execute()` / `execute_pull()` fail closed with `err_invalid_config`).
 - Error-atomic transformations: `filter(&pred)`, `project(cols)`,
   `project_exprs(names, exprs)`, `group_by(keys, aggs)`, `join(&right, cfg)`
   (rejects mismatched `PlanSemantics` with `err_invalid_config` and duplicate
@@ -121,16 +124,17 @@ Zero value `Scalar{}` has `ScalarKind.unset` and fails closed (`err_invalid_expr
   `sort(keys)`, `limit(offset, count)`.
 - All derived schemas (`project`, `project_exprs`, `group_by`, `join`) assign
   sequential 1-based field IDs `1..n` in exact output column order.
-- Introspection: `is_valid()`, `is_optimized()`, `semantics()`, `node_count()`,
+- Introspection: `is_valid()`, `is_optimized()`, `is_streaming()`, `semantics()`, `node_count()`,
   `output_schema()`, `explain()`, `descriptor() !PlanDescriptor`, `clone()`, `destroy()`.
 
 ### Separated `Optimizer`
 
-- `OptimizerConfig{ mode, predicate_pushdown, projection_pushdown, filter_fusion, constant_folding }`
+- `OptimizerConfig{ mode, predicate_pushdown, projection_pushdown, filter_fusion, constant_folding, topn_pushdown }`
 - `optimize(&plan, cfg) !Plan`, `optimize_with_report(&plan, cfg) !(Plan, OptimizerReport)`
 - `OptimizerReport` counts: `predicates_pushed` (single-operator pushdown hops),
   `projections_pruned` (scan columns eliminated), `filters_fused` (adjacent
-  filters merged), `constants_folded` (pure non-throwing constant subtrees folded).
+  filters merged), `constants_folded` (pure non-throwing constant subtrees folded),
+  `topn_fused` (`Limit`-over-`Sort` pairs enabled for bounded stable Top-N heap execution without altering `PlanOpKind` or `explain()`).
 - **Soundness barriers:**
   - Never pushes predicates below `Limit` or `FullOuter` join; never pushes
     right-side predicates below `LeftOuter`/`LeftSemi`/`LeftAnti` or left-side
@@ -153,6 +157,14 @@ Zero value `Scalar{}` has `ScalarKind.unset` and fails closed (`err_invalid_expr
 - `(mut c BatchCursor) next(mut ctx) !(columnar.Batch, bool)` — returns
   `(Batch{}, false)` on clean EOS, `err_closed` (`72017`) after `close()`,
   `err_uninitialized` (`72002`) on zero-value cursor.
+- **Lazy `PullCursor` & `SourceRef` (`pull.v`):**
+  - `PullBatch{ batch columnar.Batch; has_batch bool }`, `PullFn = fn (mut bctx.Context, voidptr) !PullBatch`, `SourceCloseFn = fn (voidptr)`
+  - `new_source_ref(pull_fn, close_fn, user_data) !SourceRef`, `(p &Plan) open_pull(mut ctx, src, cfg) !PullCursor`, `(p &Plan) execute_pull(mut ctx, cfg) !PullCursor`
+  - `(mut c PullCursor) next(mut ctx) !PullBatch`, `output_schema() !schema.Schema`, `stats() ExecStats`, `is_closed() bool`, `close()`, `destroy()`
+  - Rejects blocking plans (`Sort`/`Join`/`Aggregate`) with `err_blocking_plan` (`72021`) before pulling; invokes `close_fn` exactly once across EOF, `LIMIT 0`, cancellation, deadline, runtime error, `close()`, and `destroy()`.
+- **Word-granular filter bitmasks & Top-N (`filter_vec.v`, `exec.v`):**
+  - `Filter` evaluates predicates over `[]u64` masks (`kernels.bits` + CTZ) with strict Kleene 3-valued `NULL` logic, short-circuiting, and exact first-error precedence; `Filter -> Project` materializes only projected columns and surviving rows.
+  - `Sort -> Limit` with `OptimizerConfig.topn_pushdown: true` executes an `O(N log K)` / `O(K)` stable max-heap preserving global multi-batch tie-break order and full `.reject_nan` validation across key and non-key float columns.
 - **Aggregation (`aggregate.v`):**
   - Global empty aggregation (0 keys, 0 rows) emits 1 row (`COUNT(*)=0`,
     `COUNT=0`, `SUM/MIN/MAX/AVG/VARIANCE=NULL`). Keyed `group_by` on 0 rows

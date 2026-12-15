@@ -11,6 +11,7 @@ vlib_c_symbols = []
 include = [
 	"*.v",
 	"columnar/**/*.v",
+	"arrowstream/**/*.v",
 	"examples/**/*.v",
 ]
 exclude = [".build/**", ".drift/**", ".drift-work/**", ".vendor/**", "tools/**", ".toolchain/**"]

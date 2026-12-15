@@ -181,6 +181,7 @@ mut:
 	declared_schema      schema.Schema
 	batches              []columnar.Batch
 	source               flow.SourceRef[columnar.Batch]
+	source_bound         bool
 	needed_cols          []string
 	preserve_cardinality bool
 	preds                []Expr
@@ -193,6 +194,7 @@ mut:
 	sort_keys            []SortKey
 	limit_offset         int
 	limit_count          int
+	topn_enabled         bool
 }
 
 fn free_string_slice(mut arr []string) {
@@ -279,9 +281,11 @@ fn clone_plan_node(n &PlanNode) !PlanNode {
 		left:                 n.left
 		right:                n.right
 		source:               n.source
+		source_bound:         n.source_bound
 		preserve_cardinality: n.preserve_cardinality
 		limit_offset:         n.limit_offset
 		limit_count:          n.limit_count
+		topn_enabled:         n.topn_enabled
 	}
 	mut ok := false
 	defer {
@@ -362,14 +366,15 @@ fn clone_plan_node(n &PlanNode) !PlanNode {
 // Single owner; call destroy() idempotently under -gc none.
 pub struct Plan {
 mut:
-	cfg         PlanConfig
-	nodes       []PlanNode
-	root_idx    int = -1
-	optimized   bool
-	has_source  bool
-	source_used bool
-	nodes_count int
-	initialized bool
+	cfg                PlanConfig
+	nodes              []PlanNode
+	root_idx           int = -1
+	optimized          bool
+	has_source         bool
+	has_unbound_schema bool
+	source_used        bool
+	nodes_count        int
+	initialized        bool
 }
 
 // scan_batch starts a logical Plan retaining an O(columns) refcount hold on batch.
@@ -474,6 +479,7 @@ pub fn scan_source(s &schema.Schema, source flow.SourceRef[columnar.Batch], cfg 
 		out_schema:      cs
 		declared_schema: ds
 		source:          source
+		source_bound:    true
 	}
 	return Plan{
 		cfg:         cfg
@@ -482,6 +488,37 @@ pub fn scan_source(s &schema.Schema, source flow.SourceRef[columnar.Batch], cfg 
 		has_source:  true
 		nodes_count: 1
 		initialized: true
+	}
+}
+
+// scan_schema starts a source-neutral logical Plan for lazy streaming via Plan.open_pull.
+// Unlike scan_source, it holds no pre-bound flow.SourceRef and may be cloned, optimized,
+// and opened against distinct query.SourceRef instances via open_pull().
+pub fn scan_schema(s &schema.Schema, cfg PlanConfig) !Plan {
+	cfg.validate()!
+	if s == unsafe { nil } || !s.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid schema')
+	}
+	mut cs := clone_schema_exact(s)!
+	mut ds := clone_schema_exact(s) or {
+		cs.destroy()
+		return err
+	}
+	mut nodes := []PlanNode{cap: cfg.max_nodes}
+	nodes << PlanNode{
+		kind:            .node_scan_source
+		out_schema:      cs
+		declared_schema: ds
+		source_bound:    false
+	}
+	return Plan{
+		cfg:                cfg
+		nodes:              nodes
+		root_idx:           0
+		has_source:         false
+		has_unbound_schema: true
+		nodes_count:        1
+		initialized:        true
 	}
 }
 
@@ -569,7 +606,8 @@ pub fn (mut p Plan) project(columns []string) ! {
 			max_bytes:   fv.max_bytes
 		}
 	}
-	mut out_s := derive_sequential_schema(cur_schema.name(), specs)!
+	mut out_s := derive_sequential_schema_ver(cur_schema.name(), cur_schema.version(),
+		specs)!
 	mut ok := false
 	defer {
 		if !ok {
@@ -807,8 +845,8 @@ pub fn (mut p Plan) join(right &Plan, cfg JoinConfig) ! {
 	if !p.cfg.semantics.equals(right.cfg.semantics) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'join plans must have identical PlanSemantics')
 	}
-	if right.has_source {
-		return errors.new_literal(err_unsupported, .unsupported, 'cannot embed scan_source plan as join right side')
+	if right.has_source || right.has_unbound_schema {
+		return errors.new_literal(err_unsupported, .unsupported, 'cannot embed source-backed plan as join right side')
 	}
 	if p.nodes.len + right.nodes.len + 1 > p.cfg.max_nodes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'plan max_nodes exceeded by join')
@@ -1027,6 +1065,30 @@ pub fn (p &Plan) is_valid() bool {
 // is_optimized reports whether p was produced by optimize() with mode == .enabled.
 pub fn (p &Plan) is_optimized() bool {
 	return p.is_valid() && p.optimized
+}
+
+// is_streaming reports whether p is valid and contains only non-blocking streaming
+// operators (Scan, Filter, Project, ProjectExprs, Limit) eligible for PullCursor.
+pub fn (p &Plan) is_streaming() bool {
+	if !p.is_valid() {
+		return false
+	}
+	mut idx := p.root_idx
+	for idx >= 0 && idx < p.nodes.len {
+		n := &p.nodes[idx]
+		match n.kind {
+			.node_scan_batch, .node_scan_source {
+				return true
+			}
+			.node_filter, .node_project, .node_project_exprs, .node_limit {
+				idx = n.left
+			}
+			.node_aggregate, .node_join, .node_sort {
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // semantics returns the pinned PlanSemantics bound to p.
@@ -1342,14 +1404,15 @@ fn plan_copy_internal(p &Plan) !Plan {
 	}
 	ok = true
 	return Plan{
-		cfg:         p.cfg
-		nodes:       nodes
-		root_idx:    p.root_idx
-		optimized:   p.optimized
-		has_source:  p.has_source
-		source_used: p.source_used
-		nodes_count: p.nodes.len
-		initialized: true
+		cfg:                p.cfg
+		nodes:              nodes
+		root_idx:           p.root_idx
+		optimized:          p.optimized
+		has_source:         p.has_source
+		has_unbound_schema: p.has_unbound_schema
+		source_used:        p.source_used
+		nodes_count:        p.nodes.len
+		initialized:        true
 	}
 }
 

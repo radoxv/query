@@ -111,6 +111,46 @@ fn bitmap_clear_valid(valid_ptr &u8, bit_index int) {
 	}
 }
 
+fn read_bitmap_word_u64(ptr &u8, bit_offset int, total_bits int, word_idx int) u64 {
+	if word_idx < 0 {
+		return u64(0)
+	}
+	start := word_idx * 64
+	if start >= total_bits {
+		return u64(0)
+	}
+	rem := total_bits - start
+	count := if rem < 64 { rem } else { 64 }
+	tail_mask := if count == 64 { max_u64 } else { (u64(1) << u64(count)) - u64(1) }
+	if ptr == unsafe { nil } {
+		return tail_mask
+	}
+	abs_bit := bit_offset + start
+	byte_idx := abs_bit >> 3
+	bit_shift := abs_bit & 7
+	nbytes := (bit_shift + count + 7) >> 3
+	$if little_endian {
+		if bit_shift == 0 && nbytes == 8 {
+			mut w := u64(0)
+			unsafe {
+				vmemcpy(&w, voidptr(u64(ptr) + u64(byte_idx)), 8)
+			}
+			return w & tail_mask
+		}
+	}
+	mut lo := u64(0)
+	lo_bytes := if nbytes < 8 { nbytes } else { 8 }
+	for i := 0; i < lo_bytes; i++ {
+		lo |= u64(unsafe { ptr[byte_idx + i] }) << u64(i * 8)
+	}
+	mut res := lo >> u64(bit_shift)
+	if nbytes == 9 {
+		hi := u64(unsafe { ptr[byte_idx + 8] })
+		res |= hi << u64(64 - bit_shift)
+	}
+	return res & tail_mask
+}
+
 fn count_nulls_in_range(valid_ptr &u8, bit_offset int, count int) int {
 	if valid_ptr == unsafe { nil } || count <= 0 {
 		return 0
@@ -544,6 +584,15 @@ pub fn (v ColumnView[T]) validity_bitset() !bitset.BitSet {
 	return build_validity_bitset(v.valid_ptr, v.row_offset, v.row_count)
 }
 
+// validity_word returns 64 LSB-first validity bits starting at row word_idx * 64
+// (0-padded past row_count, 0 heap allocations).
+pub fn (v ColumnView[T]) validity_word(word_idx int) u64 {
+	if !v.valid {
+		return u64(0)
+	}
+	return read_bitmap_word_u64(v.valid_ptr, v.row_offset, v.row_count, word_idx)
+}
+
 // BoolColumn is a 64-byte-aligned bit-packed Arrow "b" boolean column.
 // Single owner; call destroy() idempotently under -gc none.
 pub struct BoolColumn {
@@ -822,6 +871,22 @@ pub fn (v BoolColumnView) validity_bitset() !bitset.BitSet {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized bool column view')
 	}
 	return build_validity_bitset(v.valid_ptr, v.row_offset, v.row_count)
+}
+
+// validity_word returns 64 LSB-first validity bits starting at row word_idx * 64.
+pub fn (v BoolColumnView) validity_word(word_idx int) u64 {
+	if !v.valid {
+		return u64(0)
+	}
+	return read_bitmap_word_u64(v.valid_ptr, v.row_offset, v.row_count, word_idx)
+}
+
+// bits_word returns 64 LSB-first boolean value bits starting at row word_idx * 64.
+pub fn (v BoolColumnView) bits_word(word_idx int) u64 {
+	if !v.valid {
+		return u64(0)
+	}
+	return read_bitmap_word_u64(v.bits_ptr, v.row_offset, v.row_count, word_idx)
 }
 
 // StringColumn is a 64-byte-aligned Arrow "u" UTF-8 string column strictly
@@ -1237,6 +1302,14 @@ pub fn (v StringColumnView) validity_bitset() !bitset.BitSet {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized string column view')
 	}
 	return build_validity_bitset(v.valid_ptr, v.row_offset, v.row_count)
+}
+
+// validity_word returns 64 LSB-first validity bits starting at row word_idx * 64.
+pub fn (v StringColumnView) validity_word(word_idx int) u64 {
+	if !v.valid {
+		return u64(0)
+	}
+	return read_bitmap_word_u64(v.valid_ptr, v.row_offset, v.row_count, word_idx)
 }
 
 // BytesColumn is a 64-byte-aligned Arrow "z" variable-length binary column.

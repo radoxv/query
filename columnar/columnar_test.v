@@ -1580,3 +1580,457 @@ fn test_arrow_import_contradictory_null_count_rejected() ! {
 	assert C.query_arrow_array_is_released(exp.c_array) == 0
 	mut_pa.offset = 0
 }
+
+fn test_arrow_field_id_metadata_roundtrip_swapped_and_stripped() ! {
+	fields := [
+		schema.FieldSpec{
+			id:          10
+			name:        'alpha'
+			kind:        .i64_t
+			requirement: .required
+		},
+		schema.FieldSpec{
+			id:          42
+			name:        'beta'
+			kind:        .f64_t
+			requirement: .optional
+		},
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := schema.new_schema('custom_ids', schema.SchemaVersion{ major: 1 }, fields,
+		schema.SchemaLimits{
+			max_fields:     8
+			max_name_bytes: 32
+		})!
+	defer {
+		s.destroy()
+	}
+	mut bb := new_batch_builder(&s, BatchConfig{
+		max_rows:   6
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bb.destroy()
+	}
+	bb.append_i64(0, 100)!
+	bb.append_f64(1, 1.25)!
+	bb.append_i64(0, 200)!
+	bb.append_null(1)!
+	bb.append_i64(0, 300)!
+	bb.append_f64(1, 3.75)!
+	bb.append_i64(0, 400)!
+	bb.append_f64(1, 4.5)!
+	mut full := bb.finish()!
+	defer {
+		full.destroy()
+	}
+	// Use offset > 0 slice with NULLs.
+	mut sl := full.slice(1, 3)!
+	defer {
+		sl.destroy()
+	}
+
+	// 1) Default .positional preserves 0.1.0 sequential IDs 1..2.
+	mut exp_pos := export_arrow_batch(&sl)!
+	defer {
+		exp_pos.release()
+	}
+	mut imp_pos := import_arrow_export(mut exp_pos, ArrowImportConfig{
+		policy:        .zero_copy_adopt
+		nan_policy:    .allow_nan
+		max_rows:      16
+		max_bytes:     1 << 16
+		schema_limits: schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+	})!
+	defer {
+		imp_pos.destroy()
+	}
+	assert imp_pos.field_at(0)!.id == 1
+	assert imp_pos.field_at(1)!.id == 2
+
+	// 2) .preserve_required round-trips custom IDs 10 and 42 under both .zero_copy_adopt and .copy.
+	mut exp_zc := export_arrow_batch(&sl)!
+	defer {
+		exp_zc.release()
+	}
+	mut imp_zc := import_arrow_export(mut exp_zc, ArrowImportConfig{
+		policy:          .zero_copy_adopt
+		nan_policy:      .allow_nan
+		max_rows:        16
+		max_bytes:       1 << 16
+		schema_limits:   schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+		field_id_policy: .preserve_required
+	})!
+	defer {
+		imp_zc.destroy()
+	}
+	assert imp_zc.field_at(0)!.id == 10 && imp_zc.field_at(0)!.name == 'alpha'
+	assert imp_zc.field_at(1)!.id == 42 && imp_zc.field_at(1)!.name == 'beta'
+	a0, ok_a0 := imp_zc.column[i64]('alpha')!.at(0)!
+	assert ok_a0 && a0 == 200
+	_, ok_b0 := imp_zc.column[f64]('beta')!.at(0)!
+	assert !ok_b0
+	b1, ok_b1 := imp_zc.column[f64]('beta')!.at(1)!
+	assert ok_b1 && b1 == 3.75
+
+	// 3) Swapped Arrow child order: child 0 = beta (field_id=42), child 1 = alpha (field_id=10).
+	// Verify canonical ascending-id schema aligns new_cols[0] -> alpha (10), new_cols[1] -> beta (42)
+	// under BOTH .zero_copy_adopt and .copy with offset > 0 and NULLs.
+	pols := [ArrowImportPolicy.zero_copy_adopt, .copy]
+	defer {
+		unsafe { pols.free() }
+	}
+	for pol in pols {
+		mut exp_sw := export_arrow_batch(&sl)!
+		c0_s := C.query_arrow_schema_child_at(exp_sw.c_schema, 0)
+		c1_s := C.query_arrow_schema_child_at(exp_sw.c_schema, 1)
+		C.query_arrow_set_schema_child_at(exp_sw.c_schema, 0, c1_s)
+		C.query_arrow_set_schema_child_at(exp_sw.c_schema, 1, c0_s)
+		c0_a := C.query_arrow_array_child_at(exp_sw.c_array, 0)
+		c1_a := C.query_arrow_array_child_at(exp_sw.c_array, 1)
+		C.query_arrow_set_array_child_at(exp_sw.c_array, 0, c1_a)
+		C.query_arrow_set_array_child_at(exp_sw.c_array, 1, c0_a)
+
+		mut imp_sw := import_arrow_export(mut exp_sw, ArrowImportConfig{
+			policy:          pol
+			nan_policy:      .allow_nan
+			max_rows:        16
+			max_bytes:       1 << 16
+			schema_limits:   schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+			field_id_policy: .preserve_required
+		})!
+		assert imp_sw.field_at(0)!.id == 10 && imp_sw.field_at(0)!.name == 'alpha'
+		assert imp_sw.field_at(1)!.id == 42 && imp_sw.field_at(1)!.name == 'beta'
+		va0, oka0 := imp_sw.column_at[i64](0)!.at(0)!
+		va2, oka2 := imp_sw.column_at[i64](0)!.at(2)!
+		assert oka0 && va0 == 200 && oka2 && va2 == 400
+		_, okb0 := imp_sw.column_at[f64](1)!.at(0)!
+		vb1, okb1 := imp_sw.column_at[f64](1)!.at(1)!
+		assert !okb0 && okb1 && vb1 == 3.75
+		imp_sw.destroy()
+		exp_sw.release()
+	}
+
+	// 4) Stripped metadata fails closed under .preserve_required (leaving caller export live)
+	// and falls back to positional under .preserve_if_present.
+	mut exp_strip := export_arrow_batch(&sl)!
+	defer {
+		exp_strip.release()
+	}
+	mut cs0 := unsafe { C.query_arrow_schema_child_at(exp_strip.c_schema, 0) }
+	if cs0.metadata != unsafe { nil } {
+		unsafe { C.query_arrow_free(voidptr(cs0.metadata)) }
+		cs0.metadata = unsafe { nil }
+	}
+	if mut bad := import_arrow_export(mut exp_strip, ArrowImportConfig{
+		policy:          .copy
+		nan_policy:      .allow_nan
+		max_rows:        16
+		max_bytes:       1 << 16
+		schema_limits:   schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+		field_id_policy: .preserve_required
+	})
+	{
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	assert exp_strip.is_valid()
+	mut imp_fallback := import_arrow_export(mut exp_strip, ArrowImportConfig{
+		policy:          .copy
+		nan_policy:      .allow_nan
+		max_rows:        16
+		max_bytes:       1 << 16
+		schema_limits:   schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+		field_id_policy: .preserve_if_present
+	})!
+	defer {
+		imp_fallback.destroy()
+	}
+	assert imp_fallback.field_at(0)!.id == 1 && imp_fallback.field_at(1)!.id == 42
+}
+
+fn test_arrow_field_id_metadata_corrupt_and_limits() ! {
+	// Valid roundtrip via public encode/decode helpers
+	mut enc := encode_arrow_field_id_metadata(42)!
+	defer {
+		unsafe { enc.free() }
+	}
+	fid, found := decode_arrow_field_id_metadata(enc, 16, 256)!
+	assert found && fid == 42
+
+	// Reject unset field_id_policy and non-positive metadata limits
+	if _ := (ArrowImportConfig{
+		policy:          .copy
+		nan_policy:      .allow_nan
+		max_rows:        4
+		max_bytes:       1024
+		schema_limits:   schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+		field_id_policy: .unset
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (ArrowImportConfig{
+		policy:             .copy
+		nan_policy:         .allow_nan
+		max_rows:           4
+		max_bytes:          1024
+		schema_limits:      schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+		max_metadata_pairs: 0
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Trailing bytes rejected
+	mut trailing := []u8{len: enc.len + 1, cap: enc.len + 1}
+	defer {
+		unsafe { trailing.free() }
+	}
+	unsafe { vmemcpy(trailing.data, enc.data, enc.len) }
+	if _, _ := decode_arrow_field_id_metadata(trailing, 16, 256) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+
+	// Negative pair count rejected
+	mut neg_pairs := []u8{len: 4, cap: 4}
+	defer {
+		unsafe { neg_pairs.free() }
+	}
+	write_i32_native(unsafe { &u8(neg_pairs.data) }, 0, i32(-1))
+	if _, _ := decode_arrow_field_id_metadata(neg_pairs, 16, 256) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+
+	// Duplicate keys rejected
+	key := arrow_field_id_metadata_key
+	dup_len := 4 + 2 * (4 + key.len + 4 + 1)
+	mut dup := []u8{len: dup_len, cap: dup_len}
+	defer {
+		unsafe { dup.free() }
+	}
+	dbase := unsafe { &u8(dup.data) }
+	write_i32_native(dbase, 0, i32(2))
+	mut off := 4
+	for _ in 0 .. 2 {
+		write_i32_native(dbase, off, i32(key.len))
+		off += 4
+		unsafe { vmemcpy(voidptr(u64(dbase) + u64(off)), key.str, key.len) }
+		off += key.len
+		write_i32_native(dbase, off, i32(1))
+		off += 4
+		dup[off] = `7`
+		off++
+	}
+	if _, _ := decode_arrow_field_id_metadata(dup, 16, 256) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+
+	// Non-canonical / zero / overflow field_id rejected
+	mut bad_zero := encode_arrow_field_id_metadata(1)!
+	defer {
+		unsafe { bad_zero.free() }
+	}
+	bad_zero[bad_zero.len - 1] = `0`
+	if _, _ := decode_arrow_field_id_metadata(bad_zero, 16, 256) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+
+	// Exceeding max_metadata_bytes rejected with err_limit_exceeded
+	if _, _ := decode_arrow_field_id_metadata(enc, 16, 8) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}
+
+fn test_compact_mask_and_validity_word_on_sliced_batch() ! {
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'i', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'b', kind: .bool_t, requirement: .optional },
+		schema.FieldSpec{ id: 3, name: 's', kind: .string_t, requirement: .optional },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut sch := schema.new_schema('cmask', schema.SchemaVersion{ major: 1 }, fields,
+		schema.SchemaLimits{ max_fields: 8, max_name_bytes: 16 })!
+	defer {
+		sch.destroy()
+	}
+	total := 150
+	mut bb := new_batch_builder(&sch, BatchConfig{
+		max_rows:         total
+		max_string_bytes: 1024
+		nan_policy:       .allow_nan
+	})!
+	defer {
+		bb.destroy()
+	}
+	for r in 0 .. total {
+		if r % 5 == 0 {
+			bb.append_null(0)!
+		} else {
+			bb.append_i64(0, i64(r * 10))!
+		}
+		if r % 7 == 0 {
+			bb.append_null(1)!
+		} else {
+			bb.append_bool(1, (r % 3) == 0)!
+		}
+		if r % 4 == 0 {
+			bb.append_null(2)!
+		} else if (r & 1) == 0 {
+			bb.append_string(2, 'ev')!
+		} else {
+			bb.append_string(2, 'odd')!
+		}
+	}
+	mut full := bb.finish()!
+	defer {
+		full.destroy()
+	}
+	// Non-byte-aligned offset (3) spanning 3 u64 words (133 rows).
+	mut sl := full.slice(3, 133)!
+	defer {
+		sl.destroy()
+	}
+	iv := sl.column[i64]('i')!
+	bv := sl.bool_column('b')!
+	sv := sl.string_column('s')!
+	for r in 0 .. 133 {
+		wi := r >> 6
+		bit := u64(1) << u64(r & 63)
+		_, ok_i := iv.at(r)!
+		assert ((iv.validity_word(wi) & bit) != 0) == ok_i
+		bval, ok_b := bv.at(r)!
+		assert ((bv.validity_word(wi) & bit) != 0) == ok_b
+		if ok_b {
+			assert ((bv.bits_word(wi) & bit) != 0) == bval
+		}
+		_, ok_s := sv.at(r)!
+		assert ((sv.validity_word(wi) & bit) != 0) == ok_s
+	}
+
+	// Compare compact_mask against Selection.compact oracle (with dirty high bits in last word!).
+	mut mask := []u64{len: 3, cap: 3}
+	mut sel_idx := []int{cap: 133}
+	defer {
+		unsafe {
+			mask.free()
+			sel_idx.free()
+		}
+	}
+	for r in 0 .. 133 {
+		if r % 3 == 1 {
+			mask[r >> 6] |= u64(1) << u64(r & 63)
+			sel_idx << r
+		}
+	}
+	// Pollute trailing bits >= 133 in word 2 to prove strict tail masking.
+	mask[2] |= u64(0xffffffffffff0000)
+
+	mut by_mask := sl.compact_mask(mask)!
+	defer {
+		by_mask.destroy()
+	}
+	mut sel := new_selection(sel_idx, 133, .preserve_order)!
+	defer {
+		sel.destroy()
+	}
+	mut by_sel := sel.compact(&sl, .preserve_order)!
+	defer {
+		by_sel.destroy()
+	}
+	assert by_mask.row_count() == by_sel.row_count()
+	for r in 0 .. by_sel.row_count() {
+		v1, o1 := by_mask.column_at[i64](0)!.at(r)!
+		v2, o2 := by_sel.column_at[i64](0)!.at(r)!
+		assert o1 == o2 && v1 == v2
+		b1, ob1 := by_mask.bool_column_at(1)!.at(r)!
+		b2, ob2 := by_sel.bool_column_at(1)!.at(r)!
+		assert ob1 == ob2 && b1 == b2
+		t1, os1 := by_mask.string_column_at(2)!.at(r)!
+		t2, os2 := by_sel.string_column_at(2)!.at(r)!
+		assert os1 == os2 && (!os1 || t1.equals(t2))
+	}
+
+	// All-ones mask takes O(columns) zero-copy path.
+	mut all_ones := []u64{len: 3, cap: 3, init: max_u64}
+	defer {
+		unsafe { all_ones.free() }
+	}
+	mut zc := sl.compact_mask(all_ones)!
+	defer {
+		zc.destroy()
+	}
+	assert zc.row_count() == 133
+	assert zc.column_at[i64](0)!.values_view()!.address()! == sl.column_at[i64](0)!.values_view()!.address()!
+
+	// Exact word-boundary sizes: 0, 64, and 65 rows.
+	mut s0 := full.slice(0, 0)!
+	defer { s0.destroy() }
+	mut c0 := s0.compact_mask([]u64{})!
+	defer { c0.destroy() }
+	assert c0.row_count() == 0
+
+	mut s64 := full.slice(1, 64)!
+	defer { s64.destroy() }
+	m64 := [u64(0x5555555555555555)]
+	defer { unsafe { m64.free() } }
+	mut c64 := s64.compact_mask(m64)!
+	defer { c64.destroy() }
+	assert c64.row_count() == 32
+
+	mut s65 := full.slice(1, 65)!
+	defer { s65.destroy() }
+	m65 := [u64(0x0000000000000001), u64(0xffffffffffffffff)]
+	defer { unsafe { m65.free() } }
+	mut c65 := s65.compact_mask(m65)!
+	defer { c65.destroy() }
+	assert c65.row_count() == 2
+
+	// Reject non-nullable Arrow child containing actual NULLs (consistent with Arrow spec).
+	mut exp_nn := export_arrow_batch(&s64)!
+	defer { exp_nn.release() }
+	mut nn_c0 := unsafe { C.query_arrow_schema_child_at(exp_nn.c_schema, 0) }
+	nn_c0.flags = 0
+	if mut bad_nn := import_arrow_export(mut exp_nn, ArrowImportConfig{
+		policy:        .copy
+		nan_policy:    .allow_nan
+		max_rows:      128
+		max_bytes:     1 << 16
+		schema_limits: schema.SchemaLimits{ max_fields: 8, max_name_bytes: 16 }
+	}) {
+		bad_nn.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	assert exp_nn.is_valid()
+}

@@ -66,26 +66,20 @@ in `python3 tools/check_imports.py`:
 
 ```text
 radoxv/query (Phase 03 — Core / Infra, Layer 3d):
-  Layer 1:  query            ──► query.columnar,
-                                 base.{errors,context,resources}, memory,
-                                 kernels, kernels.stats,
-                                 collections.{bitset,hash},
-                                 codec, codec.schema,
-                                 flow,
-                                 vlib:{math,os,sync.stdatomic}
-  Layer 0:  query.columnar   ──► base.{errors,resources}, memory,
-                                 kernels.bytes,
-                                 collections.{bitset,hash},
-                                 codec.schema,
-                                 vlib:{math,sync.stdatomic}
-
-Direct external runtime dependencies declared in v.mod (zero cycles):
-  radoxv/flow        (v0.1.0) ──► base, memory, kernels, collections, tasks, storage (transitive codec)
-  radoxv/codec       (v0.1.1) ──► base, memory, kernels
-  radoxv/collections (v0.1.1) ──► base, memory
-  radoxv/kernels     (v0.2.0) ──► base, memory
-  radoxv/memory      (v0.1.0) ──► base
-  radoxv/base        (v0.2.2) ──► vlib only
+  Layer 2:  query.arrowstream ──► query, query.columnar,
+                                  base.{context,errors}, codec.schema
+  Layer 1:  query             ──► query.columnar,
+                                  base.{errors,context,resources}, memory,
+                                  kernels, kernels.{bits,stats},
+                                  collections.{bitset,hash},
+                                  codec, codec.schema,
+                                  flow,
+                                  vlib:{math,math.bits,os,sync.stdatomic}
+  Layer 0:  query.columnar    ──► base.{errors,resources}, memory,
+                                  kernels.bytes,
+                                  collections.{bitset,hash},
+                                  codec.schema,
+                                  vlib:{math,math.bits,sync.stdatomic}
 ```
 
 > **Note on transitive dependencies (`tasks`, `storage`):** `query` production
@@ -116,6 +110,7 @@ categories via `errors.new_literal(...)`:
 | --- | --- | --- |
 | `query` | `72000..72099` | [docs/modules/query.md](modules/query.md) |
 | `query.columnar` | `72100..72199` | [docs/modules/columnar.md](modules/columnar.md) |
+| `query.arrowstream` | `72200..72299` | [docs/modules/arrowstream.md](modules/arrowstream.md) |
 
 ## 4. Key Architectural Decisions
 

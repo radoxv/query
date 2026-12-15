@@ -38,6 +38,9 @@ Zero values (`.unset`) and invalid bounds fail closed with `err_invalid_config`:
 ```v
 pub const arrow_alignment = u64(64)
 pub const max_columns = 4096
+pub const arrow_field_id_metadata_key = 'radoxv.field_id.v1'
+pub const default_max_metadata_pairs = 64
+pub const default_max_metadata_bytes = 4096
 
 pub enum NaNPolicy {
 	unset
@@ -55,6 +58,13 @@ pub enum ArrowImportPolicy {
 	unset
 	zero_copy_adopt
 	copy
+}
+
+pub enum ArrowFieldIdPolicy {
+	unset
+	positional
+	preserve_if_present
+	preserve_required
 }
 
 pub struct ColumnConfig {
@@ -82,11 +92,14 @@ pub:
 
 pub struct ArrowImportConfig {
 pub:
-	policy        ArrowImportPolicy
-	nan_policy    NaNPolicy
-	max_rows      int
-	max_bytes     u64
-	schema_limits schema.SchemaLimits
+	policy             ArrowImportPolicy
+	nan_policy         NaNPolicy
+	max_rows           int
+	max_bytes          u64
+	schema_limits      schema.SchemaLimits
+	field_id_policy    ArrowFieldIdPolicy = .positional
+	max_metadata_pairs int                = default_max_metadata_pairs
+	max_metadata_bytes int                = default_max_metadata_bytes
 }
 ```
 
@@ -171,6 +184,8 @@ and strictly distinguishes `NULL` from `""`.
 - `new_selection(indices []int, source_rows int, policy OrderPolicy) !Selection`
 - `selection_from_bitset(bs &bitset.BitSet) !Selection`
 - `(s &Selection) len() int`, `source_row_count() int`, `is_ordered() bool`, `is_valid() bool`, `at(pos int) !int`, `to_bitset() !bitset.BitSet`, `intersect(other &Selection) !Selection`, `compact(batch &Batch, policy OrderPolicy) !Batch`, `destroy()`
+- `(b &Batch) compact_mask(mask []u64) !Batch` — compacts directly from an LSB-first `[]u64` selection bitmask (ignoring trailing bits `>= row_count()`; O(columns) zero-copy when all rows are selected).
+- `ColumnView[T].validity_word(word_idx int) u64`, `BoolColumnView.validity_word(word_idx int) u64`, `BoolColumnView.bits_word(word_idx int) u64`, `StringColumnView.validity_word(word_idx int) u64` — 0-alloc 64-bit bitmap word access supporting sliced non-byte-aligned offsets.
 
 ## 6. Dictionary Encoding (`StringDictionary` & `IntDictionary`)
 
@@ -181,17 +196,25 @@ and strictly distinguishes `NULL` from `""`.
 - `i64_dict_from_parts(dict_values []i64, codes []i32, valid_mask &bitset.BitSet, cfg DictConfig) !IntDictionary`
 - `(d &IntDictionary) decode() !Column[i64]`, `len() int`, `dict_len() int`, `null_count() int`, `is_valid() bool`, `code_at(row int) !(i32, bool)`, `dict_value(code i32) !i64`, `value_at(row int) !(i64, bool)`, `destroy()`
 
-## 7. Arrow C Data Interface (`columnar/arrow_abi.h` & `columnar/arrow.v`)
+## 7. Arrow C Data Interface & `field_id` Metadata (`columnar/arrow_abi.h`, `columnar/arrow.v`, `columnar/metadata.v`)
 
 Implements Apache Arrow C Data Interface (`struct ArrowSchema`,
 `struct ArrowArray`) for struct batches (`"+s"`) with child formats `"b"`,
 `"c"`, `"s"`, `"i"`, `"l"`, `"C"`, `"S"`, `"I"`, `"L"`, `"f"`, `"g"`, `"u"`, `"z"`.
-Precondition: foreign Arrow arrays are trusted, live, sufficiently sized
-in-process allocations. Arrow import preserves column names, types, and
-nullability (assigning sequential 1-based IDs `1..n`), not custom `codec.schema`
-field IDs, scalar defaults, or `.deprecated` tags.
+Precondition: foreign Arrow arrays and `ArrowSchema.metadata` buffers are trusted,
+live, sufficiently sized in-process allocations. Export emits binary
+`ArrowSchema.metadata` pair `radoxv.field_id.v1=<FieldSpec.id>` on every child
+schema (freed on release). On import, `field_id_policy: .positional` (default)
+assigns sequential `1..n` IDs; `.preserve_if_present` and `.preserve_required`
+decode `radoxv.field_id.v1` (enforcing `max_metadata_pairs`/`max_metadata_bytes`,
+rejecting negative/overflow lengths, duplicate keys, and missing metadata under
+`.preserve_required`) and align swapped child columns to canonical ascending
+`codec.schema` field order.
 
 - `export_arrow_batch(b &Batch) !ArrowBatchExport`
+- `export_arrow_schema_into(sch &schema.Schema, mut dst &C.ArrowSchema) !`, `export_arrow_array_into(b &Batch, mut dst &C.ArrowArray) !`, `release_arrow_schema(mut s &C.ArrowSchema)`, `release_arrow_array(mut a &C.ArrowArray)`
+- `validate_arrow_schema(s &C.ArrowSchema, cfg ArrowImportConfig) !schema.Schema`, `import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowImportConfig) !Batch`
+- `encode_arrow_field_id_metadata(field_id u32) ![]u8`, `decode_arrow_field_id_metadata(buf []u8, max_pairs int, max_bytes int) !(u32, bool)`
 - `adopt_raw_arrow_export(mut s &C.ArrowSchema, mut a &C.ArrowArray) !ArrowBatchExport` — moves caller-owned foreign Arrow structs into an `ArrowBatchExport` (clearing caller release pointers on success; fails closed without mutating on nil/released input).
 - `(e &ArrowBatchExport) is_schema_released() bool`, `is_array_released() bool`, `is_valid() bool`, `is_released() bool`, `column_count() int`, `row_count() i64`, `exported_data_address(col_idx int) !u64`, `raw_schema() !&C.ArrowSchema`, `raw_array() !&C.ArrowArray`, `release()`, `destroy()`
 - `import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowImportConfig) !Batch`

@@ -172,55 +172,14 @@ fn exec_filter_batch(b &columnar.Batch, preds []Expr, sem PlanSemantics) !(colum
 	if rc == 0 {
 		return columnar.Batch{}, false
 	}
-	mut active := []bool{len: rc, init: true}
+	mut mask_res := eval_filter_mask_words(preds, b, sem)!
 	defer {
-		unsafe { active.free() }
+		mask_res.destroy()
 	}
-	for pi in 0 .. preds.len {
-		mut res := eval_expr_active(&preds[pi], b, sem, active)!
-		bv := res.bool_column_at(0) or {
-			res.destroy()
-			return err
-		}
-		for r in 0 .. rc {
-			if active[r] {
-				v, valid := bv.at(r) or {
-					res.destroy()
-					return err
-				}
-				active[r] = valid && v
-			}
-		}
-		res.destroy()
-	}
-	mut sel_idx := []int{cap: rc}
-	defer {
-		if sel_idx.cap > 0 {
-			unsafe { sel_idx.free() }
-		}
-	}
-	for r in 0 .. rc {
-		if active[r] {
-			sel_idx << r
-		}
-	}
-	if sel_idx.len == 0 {
+	if mask_res.selected == 0 {
 		return columnar.Batch{}, false
 	}
-	mut sel := alloc_slot[columnar.Selection]()!
-	unsafe {
-		*sel = columnar.new_selection(sel_idx, rc, .preserve_order) or {
-			free_slot(sel)
-			return err
-		}
-	}
-	out_b := sel.compact(b, .preserve_order) or {
-		sel.destroy()
-		free_slot(sel)
-		return err
-	}
-	sel.destroy()
-	free_slot(sel)
+	out_b := b.compact_mask(mask_res.words)!
 	return out_b, true
 }
 
@@ -356,190 +315,235 @@ fn exec_project_exprs_batch(b &columnar.Batch, exprs []Expr, out_schema &schema.
 	return res
 }
 
-fn compare_sort_key_rows(batch &columnar.Batch, col_idx int, kind schema.FieldKind, ra int, rb int, key SortKey, sem PlanSemantics) !int {
+struct SortKeyView {
+mut:
+	kind     schema.FieldKind
+	col_bool columnar.BoolColumnView
+	col_i8   columnar.ColumnView[i8]
+	col_i16  columnar.ColumnView[i16]
+	col_i32  columnar.ColumnView[i32]
+	col_i64  columnar.ColumnView[i64]
+	col_u8   columnar.ColumnView[u8]
+	col_u16  columnar.ColumnView[u16]
+	col_u32  columnar.ColumnView[u32]
+	col_u64  columnar.ColumnView[u64]
+	col_f32  columnar.ColumnView[f32]
+	col_f64  columnar.ColumnView[f64]
+	col_str  columnar.StringColumnView
+}
+
+fn resolve_sort_key_view(batch &columnar.Batch, col_idx int, kind schema.FieldKind) !SortKeyView {
+	mut sv := SortKeyView{
+		kind: kind
+	}
+	match kind {
+		.bool_t { sv.col_bool = batch.bool_column_at(col_idx)! }
+		.i8_t { sv.col_i8 = batch.column_at[i8](col_idx)! }
+		.i16_t { sv.col_i16 = batch.column_at[i16](col_idx)! }
+		.i32_t { sv.col_i32 = batch.column_at[i32](col_idx)! }
+		.i64_t { sv.col_i64 = batch.column_at[i64](col_idx)! }
+		.u8_t { sv.col_u8 = batch.column_at[u8](col_idx)! }
+		.u16_t { sv.col_u16 = batch.column_at[u16](col_idx)! }
+		.u32_t { sv.col_u32 = batch.column_at[u32](col_idx)! }
+		.u64_t { sv.col_u64 = batch.column_at[u64](col_idx)! }
+		.f32_t { sv.col_f32 = batch.column_at[f32](col_idx)! }
+		.f64_t { sv.col_f64 = batch.column_at[f64](col_idx)! }
+		.string_t { sv.col_str = batch.string_column_at(col_idx)! }
+		else {
+			return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported sort column kind')
+		}
+	}
+	return sv
+}
+
+fn compare_sort_key_views(va_view &SortKeyView, ra int, vb_view &SortKeyView, rb int, key SortKey) int {
 	mut a_null := false
 	mut b_null := false
 	mut cmp := 0
-	match kind {
+	match va_view.kind {
 		.bool_t {
-			bv := batch.bool_column_at(col_idx)!
-			va, ok_a := bv.at(ra)!
-			vb, ok_b := bv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				if va != vb {
-					cmp = if !va && vb { -1 } else { 1 }
+			va := va_view.col_bool.value(ra)
+			vb := vb_view.col_bool.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					if a != b {
+						cmp = if !a && b { -1 } else { 1 }
+					}
 				}
 			}
 		}
 		.i8_t {
-			cv := batch.column_at[i8](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_i8.value(ra)
+			vb := vb_view.col_i8.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.i16_t {
-			cv := batch.column_at[i16](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_i16.value(ra)
+			vb := vb_view.col_i16.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.i32_t {
-			cv := batch.column_at[i32](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_i32.value(ra)
+			vb := vb_view.col_i32.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.i64_t {
-			cv := batch.column_at[i64](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_i64.value(ra)
+			vb := vb_view.col_i64.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.u8_t {
-			cv := batch.column_at[u8](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_u8.value(ra)
+			vb := vb_view.col_u8.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.u16_t {
-			cv := batch.column_at[u16](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_u16.value(ra)
+			vb := vb_view.col_u16.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.u32_t {
-			cv := batch.column_at[u32](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_u32.value(ra)
+			vb := vb_view.col_u32.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.u64_t {
-			cv := batch.column_at[u64](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = if va < vb {
-					-1
-				} else if va > vb {
-					1
-				} else {
-					0
+			va := va_view.col_u64.value(ra)
+			vb := vb_view.col_u64.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
 				}
 			}
 		}
 		.f32_t {
-			cv := batch.column_at[f32](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				if sem.nan_policy == .reject_nan && (!is_finite_f32(va) || !is_finite_f32(vb)) {
-					return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f32 in sort')
+			va := va_view.col_f32.value(ra)
+			vb := vb_view.col_f32.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = compare_f64_total(f64(a), f64(b))
 				}
-				cmp = compare_f64_total(f64(va), f64(vb))
 			}
 		}
 		.f64_t {
-			cv := batch.column_at[f64](col_idx)!
-			va, ok_a := cv.at(ra)!
-			vb, ok_b := cv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				if sem.nan_policy == .reject_nan && (!is_finite_f64(va) || !is_finite_f64(vb)) {
-					return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f64 in sort')
+			va := va_view.col_f64.value(ra)
+			vb := vb_view.col_f64.value(rb)
+			a_null = va == none
+			b_null = vb == none
+			if a := va {
+				if b := vb {
+					cmp = compare_f64_total(a, b)
 				}
-				cmp = compare_f64_total(va, vb)
 			}
 		}
 		.string_t {
-			sv := batch.string_column_at(col_idx)!
-			ta, ok_a := sv.at(ra)!
-			tb, ok_b := sv.at(rb)!
-			a_null = !ok_a
-			b_null = !ok_b
-			if ok_a && ok_b {
-				cmp = ta.compare_lex(tb)
+			ta := va_view.col_str.value(ra)
+			tb := vb_view.col_str.value(rb)
+			a_null = ta == none
+			b_null = tb == none
+			if a := ta {
+				if b := tb {
+					cmp = a.compare_lex(b)
+				}
 			}
 		}
-		else {
-			return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported sort column kind')
-		}
+		else {}
 	}
 	if a_null && b_null {
 		return 0
@@ -553,15 +557,654 @@ fn compare_sort_key_rows(batch &columnar.Batch, col_idx int, kind schema.FieldKi
 	return if key.direction == .desc { -cmp } else { cmp }
 }
 
-fn compare_sort_rows(batch &columnar.Batch, col_indices []int, col_kinds []schema.FieldKind, ra int, rb int, keys []SortKey, sem PlanSemantics) !int {
+fn validate_non_finite_all_float_cols(inputs []columnar.Batch, s &schema.Schema) ! {
+	cols := s.field_count()
+	for ci in 0 .. cols {
+		fv := s.field_at(ci)!
+		if fv.kind == .f64_t {
+			for bi in 0 .. inputs.len {
+				cv := inputs[bi].column_at[f64](ci)!
+				rc := inputs[bi].row_count()
+				for r in 0 .. rc {
+					if v := cv.value(r) {
+						if !is_finite_f64(v) {
+							return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f64 in sort')
+						}
+					}
+				}
+			}
+		} else if fv.kind == .f32_t {
+			for bi in 0 .. inputs.len {
+				cv := inputs[bi].column_at[f32](ci)!
+				rc := inputs[bi].row_count()
+				for r in 0 .. rc {
+					if v := cv.value(r) {
+						if !is_finite_f32(v) {
+							return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f32 in sort')
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn compare_sort_rows_cached(views []SortKeyView, ra int, rb int, keys []SortKey) int {
 	for ki in 0 .. keys.len {
-		c := compare_sort_key_rows(batch, col_indices[ki], col_kinds[ki], ra, rb, keys[ki],
-			sem)!
+		c := compare_sort_key_views(&views[ki], ra, &views[ki], rb, keys[ki])
 		if c != 0 {
 			return c
 		}
 	}
 	return 0
+}
+
+struct TopNEntry {
+	batch_idx int
+	view_slot int
+	row_idx   int
+	ordinal   i64
+}
+
+fn topn_entry_less(a TopNEntry, b TopNEntry, flat_views []SortKeyView, n_keys int, keys []SortKey) bool {
+	base_a := a.view_slot * n_keys
+	base_b := b.view_slot * n_keys
+	for ki in 0 .. n_keys {
+		c := compare_sort_key_views(&flat_views[base_a + ki], a.row_idx, &flat_views[base_b + ki],
+			b.row_idx, keys[ki])
+		if c != 0 {
+			return c < 0
+		}
+	}
+	return a.ordinal < b.ordinal
+}
+
+fn topn_sift_up(mut heap []TopNEntry, start_idx int, flat_views []SortKeyView, n_keys int, keys []SortKey) {
+	mut idx := start_idx
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		// Max-heap: heap[parent] must be >= heap[idx] under topn_entry_less.
+		if topn_entry_less(heap[parent], heap[idx], flat_views, n_keys, keys) {
+			tmp := heap[parent]
+			heap[parent] = heap[idx]
+			heap[idx] = tmp
+			idx = parent
+		} else {
+			break
+		}
+	}
+}
+
+fn topn_sift_down(mut heap []TopNEntry, start_idx int, heap_len int, flat_views []SortKeyView, n_keys int, keys []SortKey) {
+	mut idx := start_idx
+	for {
+		left := idx * 2 + 1
+		if left >= heap_len {
+			break
+		}
+		mut largest := left
+		right := left + 1
+		if right < heap_len && topn_entry_less(heap[left], heap[right], flat_views, n_keys, keys) {
+			largest = right
+		}
+		if topn_entry_less(heap[idx], heap[largest], flat_views, n_keys, keys) {
+			tmp := heap[idx]
+			heap[idx] = heap[largest]
+			heap[largest] = tmp
+			idx = largest
+		} else {
+			break
+		}
+	}
+}
+
+struct TopNOutColView {
+mut:
+	kind      schema.FieldKind
+	col_bool  columnar.BoolColumnView
+	col_i8    columnar.ColumnView[i8]
+	col_i16   columnar.ColumnView[i16]
+	col_i32   columnar.ColumnView[i32]
+	col_i64   columnar.ColumnView[i64]
+	col_u8    columnar.ColumnView[u8]
+	col_u16   columnar.ColumnView[u16]
+	col_u32   columnar.ColumnView[u32]
+	col_u64   columnar.ColumnView[u64]
+	col_f32   columnar.ColumnView[f32]
+	col_f64   columnar.ColumnView[f64]
+	col_str   columnar.StringColumnView
+	col_bytes columnar.BytesColumnView
+}
+
+fn resolve_topn_out_col_view(batch &columnar.Batch, col_idx int, kind schema.FieldKind) !TopNOutColView {
+	mut ov := TopNOutColView{
+		kind: kind
+	}
+	match kind {
+		.bool_t { ov.col_bool = batch.bool_column_at(col_idx)! }
+		.i8_t { ov.col_i8 = batch.column_at[i8](col_idx)! }
+		.i16_t { ov.col_i16 = batch.column_at[i16](col_idx)! }
+		.i32_t { ov.col_i32 = batch.column_at[i32](col_idx)! }
+		.i64_t { ov.col_i64 = batch.column_at[i64](col_idx)! }
+		.u8_t { ov.col_u8 = batch.column_at[u8](col_idx)! }
+		.u16_t { ov.col_u16 = batch.column_at[u16](col_idx)! }
+		.u32_t { ov.col_u32 = batch.column_at[u32](col_idx)! }
+		.u64_t { ov.col_u64 = batch.column_at[u64](col_idx)! }
+		.f32_t { ov.col_f32 = batch.column_at[f32](col_idx)! }
+		.f64_t { ov.col_f64 = batch.column_at[f64](col_idx)! }
+		.string_t { ov.col_str = batch.string_column_at(col_idx)! }
+		.bytes_t { ov.col_bytes = batch.bytes_column_at(col_idx)! }
+		else {
+			return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported column kind')
+		}
+	}
+	return ov
+}
+
+fn append_topn_string_cell(sv columnar.StringColumnView, row int, ci int, mut bb columnar.BatchBuilder) ! {
+	ts, valid := sv.at(row)!
+	if !valid {
+		bb.append_null(ci)!
+		return
+	}
+	s := ts.clone_string()!
+	defer {
+		if s.len > 0 {
+			unsafe { s.free() }
+		}
+	}
+	bb.append_string(ci, s)!
+}
+
+fn append_topn_bytes_cell(bv columnar.BytesColumnView, row int, ci int, mut bb columnar.BatchBuilder) ! {
+	v, valid := bv.at(row)!
+	if !valid {
+		bb.append_null(ci)!
+		return
+	}
+	mut tmp := []u8{len: v.len(), cap: v.len()}
+	defer {
+		if tmp.cap > 0 {
+			unsafe { tmp.free() }
+		}
+	}
+	for i := 0; i < v.len(); i++ {
+		tmp[i] = v.at(i)!
+	}
+	bb.append_bytes(ci, tmp)!
+}
+
+fn append_topn_out_cell(ov &TopNOutColView, row int, ci int, mut bb columnar.BatchBuilder) ! {
+	match ov.kind {
+		.bool_t {
+			if v := ov.col_bool.value(row) {
+				bb.append_bool(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.i8_t {
+			if v := ov.col_i8.value(row) {
+				bb.append_i8(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.i16_t {
+			if v := ov.col_i16.value(row) {
+				bb.append_i16(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.i32_t {
+			if v := ov.col_i32.value(row) {
+				bb.append_i32(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.i64_t {
+			if v := ov.col_i64.value(row) {
+				bb.append_i64(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.u8_t {
+			if v := ov.col_u8.value(row) {
+				bb.append_u8(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.u16_t {
+			if v := ov.col_u16.value(row) {
+				bb.append_u16(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.u32_t {
+			if v := ov.col_u32.value(row) {
+				bb.append_u32(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.u64_t {
+			if v := ov.col_u64.value(row) {
+				bb.append_u64(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.f32_t {
+			if v := ov.col_f32.value(row) {
+				bb.append_f32(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.f64_t {
+			if v := ov.col_f64.value(row) {
+				bb.append_f64(ci, v)!
+			} else {
+				bb.append_null(ci)!
+			}
+		}
+		.string_t {
+			append_topn_string_cell(ov.col_str, row, ci, mut bb)!
+		}
+		.bytes_t {
+			append_topn_bytes_cell(ov.col_bytes, row, ci, mut bb)!
+		}
+		else {
+			return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported column kind')
+		}
+	}
+}
+
+fn kind_fixed_bytes_est(k schema.FieldKind) u64 {
+	return match k {
+		.i8_t, .u8_t { u64(1) }
+		.i16_t, .u16_t { u64(2) }
+		.i32_t, .u32_t, .f32_t { u64(4) }
+		.i64_t, .u64_t, .f64_t { u64(8) }
+		else { u64(0) }
+	}
+}
+
+fn slice_sorted_batches(sorted []columnar.Batch, offset int, count int, batch_size int) !([]columnar.Batch, u64) {
+	mut raw := []columnar.Batch{cap: sorted.len}
+	defer {
+		for i in 0 .. raw.len {
+			raw[i].destroy()
+		}
+		if raw.cap > 0 {
+			unsafe { (&array(&raw)).free() }
+		}
+	}
+	mut skip := offset
+	mut rem := count
+	mut rows_out := u64(0)
+	for i in 0 .. sorted.len {
+		if rem == 0 {
+			break
+		}
+		rc := sorted[i].row_count()
+		if skip >= rc {
+			skip -= rc
+			continue
+		}
+		start := skip
+		skip = 0
+		avail := rc - start
+		take := if avail < rem { avail } else { rem }
+		if take > 0 {
+			raw << sorted[i].slice(start, take)!
+			rem -= take
+			rows_out += u64(take)
+		}
+	}
+	out := chunk_batches(raw, batch_size)!
+	return out, rows_out
+}
+
+fn exec_topn_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &schema.Schema, keys []SortKey, offset int, count int, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, ExecStats) {
+	check_ctx_ready(&ctx)!
+	mut actual_s_slot := alloc_slot[schema.Schema]()!
+	mut has_actual_s := false
+	defer {
+		if has_actual_s {
+			actual_s_slot.destroy()
+		}
+		free_slot(actual_s_slot)
+	}
+	if inputs.len > 0 {
+		unsafe {
+			*actual_s_slot = inputs[0].clone_schema()!
+		}
+		has_actual_s = true
+	}
+	effective_schema := if has_actual_s { actual_s_slot } else { in_schema }
+
+	// Validate .reject_nan across ALL scanned rows and ALL float columns (key and non-key)
+	// for strict parity with full sort (concat_batches_with_schema + exec_sort_batches).
+	if sem.nan_policy == .reject_nan {
+		validate_non_finite_all_float_cols(inputs, effective_schema)!
+	}
+
+	mut total_rows := 0
+	for bi in 0 .. inputs.len {
+		rc := inputs[bi].row_count()
+		if total_rows > max_int - rc {
+			return errors.new_literal(err_overflow, .invalid_input, 'top-n row count overflow')
+		}
+		total_rows += rc
+	}
+	if total_rows == 0 || count == 0 || offset >= total_rows {
+		return []columnar.Batch{}, ExecStats{
+			batches_in:        u64(inputs.len)
+			batches_out:       0
+			rows_in:           u64(total_rows)
+			rows_out:          0
+			peak_memory_bytes: 0
+		}
+	}
+
+	k_u64 := u64(offset) + u64(count)
+	// When offset + count >= total_rows, fall back to full sort + slice so Top-N never
+	// requires a larger memory budget or extra heap overhead than full sort.
+	if k_u64 >= u64(total_rows) {
+		mut sorted, sst := exec_sort_batches(mut ctx, inputs, in_schema, keys, sem, exec_cfg)!
+		defer {
+			free_batch_slice(mut sorted)
+		}
+		out, rows_out := slice_sorted_batches(sorted, offset, count, exec_cfg.batch_size)!
+		return out, ExecStats{
+			batches_in:        sst.batches_in
+			batches_out:       u64(out.len)
+			rows_in:           sst.rows_in
+			rows_out:          rows_out
+			peak_memory_bytes: sst.peak_memory_bytes
+		}
+	}
+	k := int(k_u64)
+	n_keys := keys.len
+	// Strictly O(K) view-slot pool: at most K batches can have live entries in the heap
+	// simultaneously, plus 1 active slot for the batch currently being scanned.
+	max_slots := if inputs.len < k + 1 { inputs.len } else { k + 1 }
+	heap_bytes := checked_mul_u64(u64(k), u64(sizeof(TopNEntry)))!
+	view_count := checked_mul_u64(u64(max_slots), u64(n_keys))!
+	views_bytes := checked_mul_u64(view_count, u64(sizeof(SortKeyView)))!
+	work_mem0 := checked_add_u64(heap_bytes, views_bytes)!
+	work_mem := checked_add_u64(work_mem0, u64(64))!
+	if work_mem > exec_cfg.memory_budget_bytes {
+		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'top-n working memory exceeds memory_budget_bytes')
+	}
+
+	mut key_indices := []int{cap: n_keys}
+	mut key_kinds := []schema.FieldKind{cap: n_keys}
+	defer {
+		if key_indices.cap > 0 {
+			unsafe { key_indices.free() }
+		}
+		if key_kinds.cap > 0 {
+			unsafe { key_kinds.free() }
+		}
+	}
+	for sk in keys {
+		ci, ck := find_schema_col_index(effective_schema, sk.column)!
+		key_indices << ci
+		key_kinds << ck
+	}
+
+	flat_len := max_slots * n_keys
+	mut flat_views := []SortKeyView{len: flat_len, cap: flat_len}
+	mut slot_refcnt := []int{len: max_slots, cap: max_slots}
+	mut free_slots := []int{len: max_slots, cap: max_slots}
+	mut free_top := max_slots
+	mut heap := []TopNEntry{cap: k}
+	defer {
+		if flat_views.cap > 0 {
+			unsafe { flat_views.free() }
+		}
+		if slot_refcnt.cap > 0 {
+			unsafe { slot_refcnt.free() }
+		}
+		if free_slots.cap > 0 {
+			unsafe { free_slots.free() }
+		}
+		if heap.cap > 0 {
+			unsafe { heap.free() }
+		}
+	}
+	for s_i := 0; s_i < max_slots; s_i++ {
+		free_slots[s_i] = max_slots - 1 - s_i
+	}
+
+	mut global_ord := i64(0)
+	for bi in 0 .. inputs.len {
+		check_ctx_ready(&ctx)!
+		rc := inputs[bi].row_count()
+		if rc == 0 {
+			continue
+		}
+		free_top--
+		cur_slot := free_slots[free_top]
+		slot_refcnt[cur_slot] = 0
+		base_slot := cur_slot * n_keys
+		for ki in 0 .. n_keys {
+			flat_views[base_slot + ki] = resolve_sort_key_view(&inputs[bi], key_indices[ki],
+				key_kinds[ki])!
+		}
+		for r in 0 .. rc {
+			if (r & 4095) == 0 && r > 0 {
+				check_ctx_ready(&ctx)!
+			}
+			cand := TopNEntry{
+				batch_idx: bi
+				view_slot: cur_slot
+				row_idx:   r
+				ordinal:   global_ord
+			}
+			global_ord++
+			if heap.len < k {
+				heap << cand
+				slot_refcnt[cur_slot]++
+				topn_sift_up(mut heap, heap.len - 1, flat_views, n_keys, keys)
+			} else if topn_entry_less(cand, heap[0], flat_views, n_keys, keys) {
+				old_slot := heap[0].view_slot
+				heap[0] = cand
+				slot_refcnt[cur_slot]++
+				slot_refcnt[old_slot]--
+				if slot_refcnt[old_slot] == 0 && old_slot != cur_slot {
+					free_slots[free_top] = old_slot
+					free_top++
+				}
+				topn_sift_down(mut heap, 0, heap.len, flat_views, n_keys, keys)
+			}
+		}
+		if slot_refcnt[cur_slot] == 0 {
+			free_slots[free_top] = cur_slot
+			free_top++
+		}
+	}
+
+	// Heapsort max-heap into exact ascending topn_entry_less order in-place.
+	for end := heap.len - 1; end > 0; end-- {
+		tmp := heap[0]
+		heap[0] = heap[end]
+		heap[end] = tmp
+		topn_sift_down(mut heap, 0, end, flat_views, n_keys, keys)
+	}
+
+	out_n := heap.len - offset
+	if out_n <= 0 {
+		return []columnar.Batch{}, ExecStats{
+			batches_in:        u64(inputs.len)
+			batches_out:       0
+			rows_in:           u64(total_rows)
+			rows_out:          0
+			peak_memory_bytes: work_mem
+		}
+	}
+
+	all_cols := effective_schema.field_count()
+	mut all_kinds := []schema.FieldKind{cap: all_cols}
+	defer {
+		if all_kinds.cap > 0 {
+			unsafe { all_kinds.free() }
+		}
+	}
+	for ci in 0 .. all_cols {
+		all_kinds << effective_schema.field_at(ci)!.kind
+	}
+
+	// Resolve output views once per contributing input batch (avoiding O(K*N) slice null rescans).
+	mut batch_to_slot := []int{len: inputs.len, cap: inputs.len, init: -1}
+	mut unique_batches := []int{cap: if inputs.len < out_n { inputs.len } else { out_n }}
+	defer {
+		unsafe {
+			batch_to_slot.free()
+			unique_batches.free()
+		}
+	}
+	for j in offset .. heap.len {
+		bi := heap[j].batch_idx
+		if batch_to_slot[bi] < 0 {
+			batch_to_slot[bi] = unique_batches.len
+			unique_batches << bi
+		}
+	}
+	out_views_len := unique_batches.len * all_cols
+	mut out_views := []TopNOutColView{cap: out_views_len}
+	defer {
+		if out_views.cap > 0 {
+			unsafe { out_views.free() }
+		}
+	}
+	for ub in unique_batches {
+		for ci in 0 .. all_cols {
+			out_views << resolve_topn_out_col_view(&inputs[ub], ci, all_kinds[ci])!
+		}
+	}
+
+	// Compute exact per-column output footprint and check total budget BEFORE allocating BatchBuilder.
+	mut max_col_var_bytes := u64(0)
+	mut n_var_cols := u64(0)
+	mut fixed_out_bytes := u64(0)
+	vbytes := u64((out_n + 7) / 8)
+	for ci in 0 .. all_cols {
+		ck := all_kinds[ci]
+		if ck == .string_t {
+			n_var_cols++
+			mut col_var := u64(0)
+			for j in offset .. heap.len {
+				e := heap[j]
+				slot := batch_to_slot[e.batch_idx]
+				if ts := out_views[slot * all_cols + ci].col_str.value(e.row_idx) {
+					col_var = checked_add_u64(col_var, u64(ts.len()))!
+				}
+			}
+			if col_var > max_col_var_bytes {
+				max_col_var_bytes = col_var
+			}
+			off_bytes := checked_mul_u64(u64(out_n + 1), u64(sizeof(i32)))!
+			fixed_out_bytes = checked_add_u64(fixed_out_bytes, checked_add_u64(off_bytes,
+				vbytes)!)!
+		} else if ck == .bytes_t {
+			n_var_cols++
+			mut col_var := u64(0)
+			for j in offset .. heap.len {
+				e := heap[j]
+				slot := batch_to_slot[e.batch_idx]
+				if v := out_views[slot * all_cols + ci].col_bytes.value(e.row_idx) {
+					col_var = checked_add_u64(col_var, u64(v.len()))!
+				}
+			}
+			if col_var > max_col_var_bytes {
+				max_col_var_bytes = col_var
+			}
+			off_bytes := checked_mul_u64(u64(out_n + 1), u64(sizeof(i32)))!
+			fixed_out_bytes = checked_add_u64(fixed_out_bytes, checked_add_u64(off_bytes,
+				vbytes)!)!
+		} else if ck == .bool_t {
+			fixed_out_bytes = checked_add_u64(fixed_out_bytes, vbytes + vbytes)!
+		} else {
+			es := kind_fixed_bytes_est(ck)
+			col_b := checked_mul_u64(u64(out_n), es)!
+			fixed_out_bytes = checked_add_u64(fixed_out_bytes, checked_add_u64(col_b,
+				vbytes)!)!
+		}
+	}
+	if max_col_var_bytes > u64(max_i32) {
+		return errors.new_literal(err_overflow, .invalid_input, 'top-n varwidth bytes overflow')
+	}
+	max_sbytes := if max_col_var_bytes == 0 { u64(1) } else { max_col_var_bytes }
+	reserved_var_bytes := checked_mul_u64(n_var_cols, max_sbytes)!
+	est_out_mem := checked_add_u64(fixed_out_bytes, reserved_var_bytes)!
+	pre_total_mem := checked_add_u64(work_mem, est_out_mem)!
+	if pre_total_mem > exec_cfg.memory_budget_bytes {
+		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'top-n memory exceeds memory_budget_bytes')
+	}
+
+	nan_col := make_col_nan_policy(sem.nan_policy)
+	mut bb := alloc_slot[columnar.BatchBuilder]()!
+	unsafe {
+		*bb = columnar.new_batch_builder(effective_schema, columnar.BatchConfig{
+			max_rows:         out_n
+			max_string_bytes: max_sbytes
+			nan_policy:       nan_col
+		}) or {
+			free_slot(bb)
+			return err
+		}
+	}
+	for j in offset .. heap.len {
+		e := heap[j]
+		slot := batch_to_slot[e.batch_idx]
+		for ci in 0 .. all_cols {
+			append_topn_out_cell(unsafe { &out_views[slot * all_cols + ci] }, e.row_idx,
+				ci, mut bb) or {
+				bb.destroy()
+				free_slot(bb)
+				return err
+			}
+		}
+	}
+	mut out_batch := bb.finish() or {
+		bb.destroy()
+		free_slot(bb)
+		return err
+	}
+	bb.destroy()
+	free_slot(bb)
+
+	actual_mem := checked_add_u64(work_mem, out_batch.size_bytes())!
+	peak_mem := if pre_total_mem > actual_mem { pre_total_mem } else { actual_mem }
+	if peak_mem > exec_cfg.memory_budget_bytes {
+		out_batch.destroy()
+		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'top-n memory exceeds memory_budget_bytes')
+	}
+
+	mut single := []columnar.Batch{cap: 1}
+	single << out_batch
+	defer {
+		out_batch.destroy()
+		if single.cap > 0 {
+			unsafe { (&array(&single)).free() }
+		}
+	}
+	chunked := chunk_batches(single, exec_cfg.batch_size)!
+	return chunked, ExecStats{
+		batches_in:        u64(inputs.len)
+		batches_out:       u64(chunked.len)
+		rows_in:           u64(total_rows)
+		rows_out:          u64(out_n)
+		peak_memory_bytes: peak_mem
+	}
 }
 
 fn exec_sort_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &schema.Schema, keys []SortKey, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, ExecStats) {
@@ -581,6 +1224,9 @@ fn exec_sort_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &s
 		has_actual_s = true
 	}
 	effective_schema := if has_actual_s { actual_s_slot } else { in_schema }
+	if sem.nan_policy == .reject_nan {
+		validate_non_finite_all_float_cols(inputs, effective_schema)!
+	}
 	nan_col := make_col_nan_policy(sem.nan_policy)
 	mut all_b := alloc_slot[columnar.Batch]()!
 	unsafe {
@@ -603,18 +1249,14 @@ fn exec_sort_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &s
 		free_slot(all_b)
 		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'sort memory exceeds memory_budget_bytes')
 	}
-	mut col_indices := []int{cap: keys.len}
-	mut col_kinds := []schema.FieldKind{cap: keys.len}
+	mut views := []SortKeyView{cap: keys.len}
 	mut indices := []int{len: n}
 	mut scratch := []int{len: n}
 	defer {
 		all_b.destroy()
 		free_slot(all_b)
-		if col_indices.cap > 0 {
-			unsafe { col_indices.free() }
-		}
-		if col_kinds.cap > 0 {
-			unsafe { col_kinds.free() }
+		if views.cap > 0 {
+			unsafe { views.free() }
 		}
 		if indices.cap > 0 {
 			unsafe { indices.free() }
@@ -625,30 +1267,7 @@ fn exec_sort_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &s
 	}
 	for k in keys {
 		ci, ck := find_schema_col_index(effective_schema, k.column)!
-		col_indices << ci
-		col_kinds << ck
-	}
-	// Pre-check finite floats under .reject_nan even for single-row batches.
-	if sem.nan_policy == .reject_nan {
-		for ki in 0 .. keys.len {
-			if col_kinds[ki] == .f64_t {
-				cv := all_b.column_at[f64](col_indices[ki])!
-				for r in 0 .. n {
-					v, ok := cv.at(r)!
-					if ok && !is_finite_f64(v) {
-						return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f64 in sort')
-					}
-				}
-			} else if col_kinds[ki] == .f32_t {
-				cv := all_b.column_at[f32](col_indices[ki])!
-				for r in 0 .. n {
-					v, ok := cv.at(r)!
-					if ok && !is_finite_f32(v) {
-						return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f32 in sort')
-					}
-				}
-			}
-		}
+		views << resolve_sort_key_view(all_b, ci, ck)!
 	}
 
 	for i in 0 .. n {
@@ -668,8 +1287,7 @@ fn exec_sort_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &s
 			mut r := mid
 			mut k := left
 			for l < mid && r < right {
-				c := compare_sort_rows(all_b, col_indices, col_kinds, indices[l], indices[r],
-					keys, sem)!
+				c := compare_sort_rows_cached(views, indices[l], indices[r], keys)
 				if c <= 0 {
 					scratch[k] = indices[l]
 					l++
@@ -836,6 +1454,63 @@ fn exec_node_filter(mut ctx bctx.Context, p &Plan, node &PlanNode, exec_cfg Exec
 }
 
 fn exec_node_project(mut ctx bctx.Context, p &Plan, node &PlanNode, exec_cfg ExecConfig) !([]columnar.Batch, ExecStats) {
+	// Late materialization: when Project wraps Filter, evaluate the []u64 filter mask
+	// on the input batch, zero-copy project only output columns, then compact only
+	// surviving rows of the projected columns.
+	if node.left >= 0 && p.nodes[node.left].kind == .node_filter {
+		fnode := &p.nodes[node.left]
+		mut child_batches, child_st := exec_plan_node(mut ctx, p, fnode.left, exec_cfg)!
+		mut raw := []columnar.Batch{cap: child_batches.len}
+		defer {
+			free_batch_slice(mut child_batches)
+			for i in 0 .. raw.len {
+				raw[i].destroy()
+			}
+			if raw.cap > 0 {
+				unsafe { (&array(&raw)).free() }
+			}
+		}
+		mut rows_out := u64(0)
+		for i in 0 .. child_batches.len {
+			check_ctx_ready(&ctx)!
+			mut mask_res := eval_filter_mask_words(fnode.preds, unsafe { &child_batches[i] },
+				p.cfg.semantics)!
+			if mask_res.selected > 0 {
+				mut pb_slot := alloc_slot[columnar.Batch]() or {
+					mask_res.destroy()
+					return err
+				}
+				unsafe {
+					*pb_slot = child_batches[i].project(node.proj_cols) or {
+						free_slot(pb_slot)
+						mask_res.destroy()
+						return err
+					}
+				}
+				comp := pb_slot.compact_mask(mask_res.words) or {
+					pb_slot.destroy()
+					free_slot(pb_slot)
+					mask_res.destroy()
+					return err
+				}
+				pb_slot.destroy()
+				free_slot(pb_slot)
+				rows_out += u64(comp.row_count())
+				raw << comp
+			}
+			mask_res.destroy()
+		}
+		out := chunk_batches(raw, exec_cfg.batch_size)!
+		return out, ExecStats{
+			batches_in:        child_st.batches_in
+			batches_out:       u64(out.len)
+			rows_in:           child_st.rows_in
+			rows_out:          rows_out
+			peak_memory_bytes: child_st.peak_memory_bytes
+			spilled_batches:   child_st.spilled_batches
+			spilled_bytes:     child_st.spilled_bytes
+		}
+	}
 	mut child_batches, child_st := exec_plan_node(mut ctx, p, node.left, exec_cfg)!
 	mut out := []columnar.Batch{cap: child_batches.len}
 	mut ok := false
@@ -899,6 +1574,23 @@ fn exec_node_project_exprs(mut ctx bctx.Context, p &Plan, node &PlanNode, exec_c
 }
 
 fn exec_node_limit(mut ctx bctx.Context, p &Plan, node &PlanNode, exec_cfg ExecConfig) !([]columnar.Batch, ExecStats) {
+	if node.topn_enabled && node.left >= 0 && p.nodes[node.left].kind == .node_sort {
+		snode := &p.nodes[node.left]
+		mut child_batches, child_st := exec_plan_node(mut ctx, p, snode.left, exec_cfg)!
+		defer {
+			free_batch_slice(mut child_batches)
+		}
+		in_schema := &p.nodes[snode.left].out_schema
+		out, tst := exec_topn_batches(mut ctx, child_batches, in_schema, snode.sort_keys,
+			node.limit_offset, node.limit_count, p.cfg.semantics, exec_cfg)!
+		return out, merge_stats(ExecStats{
+			batches_in:        child_st.batches_in
+			rows_in:           child_st.rows_in
+			peak_memory_bytes: child_st.peak_memory_bytes
+			spilled_batches:   child_st.spilled_batches
+			spilled_bytes:     child_st.spilled_bytes
+		}, tst)
+	}
 	mut child_batches, child_st := exec_plan_node(mut ctx, p, node.left, exec_cfg)!
 	mut raw := []columnar.Batch{cap: child_batches.len}
 	defer {
@@ -1034,6 +1726,9 @@ pub fn (p &Plan) execute(mut ctx bctx.Context, cfg ExecConfig) !BatchCursor {
 	check_ctx_ready(&ctx)!
 	if !p.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized plan')
+	}
+	if p.has_unbound_schema {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'scan_schema plan requires open_pull with SourceRef')
 	}
 	if p.has_source && p.source_used {
 		return errors.new_literal(err_closed, .closed, 'scan_source plan already executed')

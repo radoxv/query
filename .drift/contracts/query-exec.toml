@@ -13,8 +13,8 @@ indirect = "none"
 
 [bind]
 code = [
-  "exec.v", "aggregate.v", "join.v", "spill.v", "flow_bridge.v", "adapter.v", "query_exec_test.v",
-  "query_exec_laws_test.v",
+  "exec.v", "filter_vec.v", "pull.v", "aggregate.v", "join.v", "spill.v", "flow_bridge.v",
+  "adapter.v", "query_exec_test.v", "query_exec_laws_test.v", "query_pull_test.v",
 ]
 
 [cases.cursor-bounded-batches-eos-closed-sort-limit]
@@ -141,6 +141,47 @@ then.int_secondary = 72018
 then.int_tertiary = 72020
 then.bool_output = true
 then.items = [25, 30]
+
+[cases.pull-cursor-lazy-limit-zero-blocking-and-close-once]
+at = ["unit"]
+writes = []
+when.operation = "pull_cursor_lazy_and_blocking"
+when.int_limit = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.int_tertiary = 72021
+then.bool_output = true
+then.bool_secondary = true
+then.items = [0, 1, 2, 3, 4]
+
+[cases.filter-bitmask-three-valued-null-and-error-precedence]
+at = ["unit"]
+writes = []
+when.operation = "filter_bitmask_three_valued_precedence"
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.int_secondary = 72009
+then.int_tertiary = 72008
+then.bool_output = true
+then.bool_secondary = true
+then.items = [0, 1, 2, 3, 6]
+
+[cases.topn-stable-heap-multi-batch-and-reject-nan]
+at = ["unit"]
+writes = []
+when.operation = "topn_stable_heap_parity"
+when.int_limit = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.int_secondary = 72014
+then.int_tertiary = 72010
+then.bool_output = true
+then.bool_secondary = true
+then.items = [2, 4, 6, 9, 0]
 
 [approval]
 behavior_ref = "dr2b:e78b314281f0"

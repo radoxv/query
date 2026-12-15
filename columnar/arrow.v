@@ -153,6 +153,10 @@ fn release_exported_child_schema(s &C.ArrowSchema) {
 		unsafe { C.query_arrow_free(voidptr(ms.name)) }
 		ms.name = unsafe { nil }
 	}
+	if ms.metadata != unsafe { nil } {
+		unsafe { C.query_arrow_free(voidptr(ms.metadata)) }
+		ms.metadata = unsafe { nil }
+	}
 	C.query_arrow_set_schema_release(ms, unsafe { nil })
 }
 
@@ -179,6 +183,10 @@ fn release_exported_root_schema(s &C.ArrowSchema) {
 	if ms.name != unsafe { nil } {
 		unsafe { C.query_arrow_free(voidptr(ms.name)) }
 		ms.name = unsafe { nil }
+	}
+	if ms.metadata != unsafe { nil } {
+		unsafe { C.query_arrow_free(voidptr(ms.metadata)) }
+		ms.metadata = unsafe { nil }
 	}
 	C.query_arrow_set_schema_release(ms, unsafe { nil })
 }
@@ -217,12 +225,14 @@ fn release_exported_root_array(a &C.ArrowArray) {
 	C.query_arrow_set_array_release(ma, unsafe { nil })
 }
 
-// export_arrow_batch exports b as a zero-copy Arrow C Data Interface struct batch ("+s").
-pub fn export_arrow_batch(b &Batch) !ArrowBatchExport {
-	if b == unsafe { nil } || !b.is_valid() {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized batch')
+fn build_exported_arrow_schema(sch &schema.Schema) !&C.ArrowSchema {
+	if sch == unsafe { nil } || !sch.is_valid() {
+		return errors.new_literal(err_schema_invalid, .invalid_input, 'invalid schema')
 	}
-	n := b.cols.len
+	n := sch.field_count()
+	if n <= 0 || n > max_columns {
+		return errors.new_literal(err_schema_invalid, .invalid_input, 'schema field count out of bounds')
+	}
 	mut root_s := C.query_arrow_alloc_schema()
 	if root_s == unsafe { nil } {
 		return errors.new_literal(err_limit_exceeded, .unavailable, 'arrow schema allocation failed')
@@ -243,16 +253,14 @@ pub fn export_arrow_batch(b &Batch) !ArrowBatchExport {
 		return errors.new_literal(err_limit_exceeded, .unavailable, 'arrow schema string allocation failed')
 	}
 	root_s.flags = 0
-	if n > 0 {
-		root_s.children = C.query_arrow_alloc_schema_children(i64(n))
-		if root_s.children == unsafe { nil } {
-			return errors.new_literal(err_limit_exceeded, .unavailable, 'arrow schema children allocation failed')
-		}
-		root_s.n_children = i64(n)
+	root_s.children = C.query_arrow_alloc_schema_children(i64(n))
+	if root_s.children == unsafe { nil } {
+		return errors.new_literal(err_limit_exceeded, .unavailable, 'arrow schema children allocation failed')
 	}
+	root_s.n_children = i64(n)
 
 	for i := 0; i < n; i++ {
-		fv := b.sch.field_at(i)!
+		fv := sch.field_at(i)!
 		mut cs := C.query_arrow_alloc_schema()
 		if cs == unsafe { nil } {
 			return errors.new_literal(err_limit_exceeded, .unavailable, 'arrow child schema allocation failed')
@@ -265,14 +273,24 @@ pub fn export_arrow_batch(b &Batch) !ArrowBatchExport {
 		if cs.format == unsafe { nil } || cs.name == unsafe { nil } {
 			return errors.new_literal(err_limit_exceeded, .unavailable, 'arrow child schema string allocation failed')
 		}
+		cs.metadata = encode_field_id_metadata_c(fv.id)!
 		cs.flags = if fv.requirement == .required { i64(0) } else { i64(C.ARROW_FLAG_NULLABLE) }
 	}
+	ok = true
+	return root_s
+}
 
+fn build_exported_arrow_array(b &Batch) !&C.ArrowArray {
+	if b == unsafe { nil } || !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized batch')
+	}
+	n := b.cols.len
 	mut root_a := C.query_arrow_alloc_array()
 	if root_a == unsafe { nil } {
 		return errors.new_literal(err_limit_exceeded, .unavailable, 'arrow array allocation failed')
 	}
 	C.query_arrow_set_array_release(root_a, release_exported_root_array)
+	mut ok := false
 	defer {
 		if !ok {
 			if C.query_arrow_array_is_released(root_a) == 0 {
@@ -337,6 +355,60 @@ pub fn export_arrow_batch(b &Batch) !ArrowBatchExport {
 		ca.private_data = voidptr(blk)
 	}
 
+	ok = true
+	return root_a
+}
+
+// export_arrow_schema_into populates caller-provided dst with an exported ArrowSchema ("+s")
+// carrying radoxv.field_id.v1 child metadata. Caller owns dst and releases it via its release callback.
+pub fn export_arrow_schema_into(sch &schema.Schema, mut dst &C.ArrowSchema) ! {
+	if C.query_arrow_schema_is_nil(dst) != 0 {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'nil destination arrow schema')
+	}
+	mut root_s := build_exported_arrow_schema(sch)!
+	C.query_arrow_move_schema(dst, root_s)
+	unsafe { C.query_arrow_free(voidptr(root_s)) }
+}
+
+// export_arrow_array_into populates caller-provided dst with a zero-copy ref-counted ArrowArray.
+// Caller owns dst and releases it via its release callback independently of b.
+pub fn export_arrow_array_into(b &Batch, mut dst &C.ArrowArray) ! {
+	if C.query_arrow_array_is_nil(dst) != 0 {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'nil destination arrow array')
+	}
+	mut root_a := build_exported_arrow_array(b)!
+	C.query_arrow_move_array(dst, root_a)
+	unsafe { C.query_arrow_free(voidptr(root_a)) }
+}
+
+// release_arrow_schema invokes s.release(s) idempotently when non-nil and unreleased.
+pub fn release_arrow_schema(mut s &C.ArrowSchema) {
+	C.query_arrow_release_schema(s)
+}
+
+// release_arrow_array invokes a.release(a) idempotently when non-nil and unreleased.
+pub fn release_arrow_array(mut a &C.ArrowArray) {
+	C.query_arrow_release_array(a)
+}
+
+// export_arrow_batch exports b as a zero-copy Arrow C Data Interface struct batch ("+s")
+// with radoxv.field_id.v1 child metadata.
+pub fn export_arrow_batch(b &Batch) !ArrowBatchExport {
+	if b == unsafe { nil } || !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized batch')
+	}
+	n := b.cols.len
+	mut root_s := build_exported_arrow_schema(&b.sch)!
+	mut ok := false
+	defer {
+		if !ok {
+			if C.query_arrow_schema_is_released(root_s) == 0 {
+				C.query_arrow_release_schema(root_s)
+			}
+			unsafe { C.query_arrow_free(voidptr(root_s)) }
+		}
+	}
+	mut root_a := build_exported_arrow_array(b)!
 	ok = true
 	return ArrowBatchExport{
 		c_schema:    root_s
@@ -505,11 +577,97 @@ fn cstr_to_owned_string(c &char) !string {
 	}
 }
 
-// import_arrow_batch validates and imports an Arrow C Data Interface struct batch ("+s").
-// Precondition: foreign Arrow arrays are trusted, live, sufficiently sized in-process allocations.
-// On error: neither s nor a is released or modified (caller retains ownership).
-// On success: s is always released; a is released (.copy) or moved into a ref-counted foreign owner (.zero_copy_adopt).
-pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowImportConfig) !Batch {
+fn resolve_arrow_child_field_id(cs &C.ArrowSchema, child_idx int, cfg ArrowImportConfig) !ParsedArrowFieldId {
+	if cfg.field_id_policy == .positional {
+		return ParsedArrowFieldId{
+			id:    u32(child_idx + 1)
+			found: true
+		}
+	}
+	parsed := parse_arrow_field_id_metadata(cs.metadata, cfg.max_metadata_pairs, cfg.max_metadata_bytes)!
+	if parsed.found {
+		return parsed
+	}
+	if cfg.field_id_policy == .preserve_required {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'missing required radoxv.field_id.v1 arrow metadata')
+	}
+	return ParsedArrowFieldId{
+		id:    u32(child_idx + 1)
+		found: true
+	}
+}
+
+// validate_arrow_schema validates a borrowed ArrowSchema ("+s") and builds the corresponding
+// canonical codec.schema.Schema obeying cfg.field_id_policy without releasing s.
+pub fn validate_arrow_schema(s &C.ArrowSchema, cfg ArrowImportConfig) !schema.Schema {
+	cfg.validate()!
+	if C.query_arrow_schema_is_nil(s) != 0 {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'nil arrow schema')
+	}
+	if C.query_arrow_schema_is_released(s) != 0 {
+		return errors.new_literal(err_arrow_released, .closed, 'released arrow schema')
+	}
+	if s.dictionary != unsafe { nil } {
+		return errors.new_literal(err_arrow_unsupported, .unsupported, 'arrow dictionary encoding unsupported')
+	}
+	if s.format == unsafe { nil } {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'nil root arrow format')
+	}
+	if !cstr_equals(s.format, '+s') {
+		return errors.new_literal(err_arrow_unsupported, .unsupported, 'root arrow schema must be struct "+s"')
+	}
+	if s.n_children <= 0 {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'invalid arrow child count')
+	}
+	if s.n_children > i64(max_columns) || s.n_children > i64(cfg.schema_limits.max_fields) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'arrow column count exceeds limits')
+	}
+	n := int(s.n_children)
+	mut specs := []schema.FieldSpec{cap: n}
+	defer {
+		for j := 0; j < specs.len; j++ {
+			unsafe { specs[j].name.free() }
+		}
+		unsafe { specs.free() }
+	}
+	for i := 0; i < n; i++ {
+		cs := C.query_arrow_schema_child_at(s, i64(i))
+		if cs == unsafe { nil } {
+			return errors.new_literal(err_arrow_abi, .corrupt, 'nil child arrow schema')
+		}
+		if cs.dictionary != unsafe { nil } {
+			return errors.new_literal(err_arrow_unsupported, .unsupported, 'child arrow dictionary unsupported')
+		}
+		if cs.format == unsafe { nil } || cs.name == unsafe { nil } {
+			return errors.new_literal(err_arrow_abi, .corrupt, 'nil child arrow format or name')
+		}
+		kind := arrow_format_to_kind(cs.format)!
+		fid_res := resolve_arrow_child_field_id(cs, i, cfg)!
+		cname := cstr_to_owned_string(cs.name)!
+		nullable := (cs.flags & i64(C.ARROW_FLAG_NULLABLE)) != 0
+		req := if nullable {
+			schema.FieldRequirement.optional
+		} else {
+			schema.FieldRequirement.required
+		}
+		specs << schema.FieldSpec{
+			id:          fid_res.id
+			name:        cname
+			kind:        kind
+			requirement: req
+		}
+	}
+	return schema.new_schema('arrow_batch', schema.SchemaVersion{ major: 1 }, specs, cfg.schema_limits) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_schema_invalid, .invalid_input, 'arrow schema validation failed')
+	}
+}
+
+// import_arrow_array_with_schema validates and imports an ArrowArray against a borrowed
+// ArrowSchema ("+s") without releasing s (intended for Arrow C Stream consumers reusing
+// one stream schema across batches). On error, a is untouched; on success, a is released
+// (.copy) or moved into a ref-counted foreign owner (.zero_copy_adopt).
+pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowImportConfig) !Batch {
 	cfg.validate()!
 	if C.query_arrow_schema_is_nil(s) != 0 || C.query_arrow_array_is_nil(a) != 0 {
 		return errors.new_literal(err_arrow_abi, .corrupt, 'nil arrow schema or array')
@@ -586,6 +744,7 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 			return errors.new_literal(err_arrow_abi, .corrupt, 'nil child arrow format or name')
 		}
 		kind := arrow_format_to_kind(cs.format)!
+		fid_res := resolve_arrow_child_field_id(cs, i, cfg)!
 		if ca.offset < 0 || ca.length < 0 {
 			return errors.new_literal(err_arrow_abi, .corrupt, 'negative child arrow length or offset')
 		}
@@ -711,14 +870,20 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 		}
 
 		cname := cstr_to_owned_string(cs.name)!
-		nullable := (cs.flags & i64(C.ARROW_FLAG_NULLABLE)) != 0 || actual_nulls > 0
+		nullable := (cs.flags & i64(C.ARROW_FLAG_NULLABLE)) != 0
+		if !nullable && actual_nulls > 0 {
+			if cname.len > 0 {
+				unsafe { cname.free() }
+			}
+			return errors.new_literal(err_arrow_abi, .corrupt, 'non-nullable arrow child contains nulls')
+		}
 		req := if nullable {
 			schema.FieldRequirement.optional
 		} else {
 			schema.FieldRequirement.required
 		}
 		specs << schema.FieldSpec{
-			id:          u32(i + 1)
+			id:          fid_res.id
 			name:        cname
 			kind:        kind
 			requirement: req
@@ -740,6 +905,26 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 		}
 	}
 
+	// codec.schema sorts fields by ascending id; sort child indices by specs[i].id ascending
+	// without calling methods on derived_sch (avoids V 0.5.3 defer memdup).
+	mut slot_to_child := []int{len: n, cap: n}
+	defer {
+		unsafe { slot_to_child.free() }
+	}
+	for i := 0; i < n; i++ {
+		slot_to_child[i] = i
+	}
+	for i := 1; i < n; i++ {
+		key_idx := slot_to_child[i]
+		key_id := specs[key_idx].id
+		mut j := i - 1
+		for j >= 0 && specs[slot_to_child[j]].id > key_id {
+			slot_to_child[j + 1] = slot_to_child[j]
+			j--
+		}
+		slot_to_child[j + 1] = key_idx
+	}
+
 	mut new_cols := []&ColBlock{len: n, cap: n, init: unsafe { nil }}
 	defer {
 		if !ok {
@@ -756,10 +941,11 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 
 	if cfg.policy == .copy {
 		alloc_rows := if rows > 0 { rows } else { 1 }
-		for i := 0; i < n; i++ {
-			ca := C.query_arrow_array_child_at(a, i64(i))
-			kind := child_kinds[i]
-			total_off := child_total_off[i]
+		for slot := 0; slot < n; slot++ {
+			src_i := slot_to_child[slot]
+			ca := C.query_arrow_array_child_at(a, i64(src_i))
+			kind := child_kinds[src_i]
+			total_off := child_total_off[src_i]
 			buf0 := C.query_arrow_buffer_at(ca, 0)
 			buf1 := C.query_arrow_buffer_at(ca, 1)
 			mut max_str := 1
@@ -771,7 +957,7 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 				}
 			}
 			mut blk := alloc_native_col_block_unbudgeted(kind, alloc_rows, max_str)!
-			new_cols[i] = blk
+			new_cols[slot] = blk
 			if rows > 0 {
 				for r := 0; r < rows; r++ {
 					if !bitmap_is_valid(unsafe { &u8(buf0) }, total_off + r) {
@@ -821,7 +1007,6 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 			blk.logical_bytes = compute_block_logical_bytes(blk, rows)
 			batch_bytes += blk.logical_bytes
 		}
-		C.query_arrow_release_schema(s)
 		C.query_arrow_release_array(a)
 	} else {
 		raw_owner := unsafe { C.query_arrow_alloc_block(sizeof(ForeignArrowOwner)) }
@@ -831,18 +1016,19 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 		mut owner := unsafe { &ForeignArrowOwner(raw_owner) }
 		stdatomic.store_u64(unsafe { &owner.refcount }, u64(n))
 
-		for i := 0; i < n; i++ {
+		for slot := 0; slot < n; slot++ {
+			src_i := slot_to_child[slot]
 			raw_blk := unsafe { C.query_arrow_alloc_block(sizeof(ColBlock)) }
 			if raw_blk == unsafe { nil } {
 				// Release remaining owner refs not yet assigned to ColBlocks.
-				remaining := u64(n - i)
+				remaining := u64(n - slot)
 				if stdatomic.fetch_sub_u64(unsafe { &owner.refcount }, remaining) == remaining {
 					unsafe { C.query_arrow_free(raw_owner) }
 				}
 				return errors.new_literal(err_limit_exceeded, .unavailable, 'foreign column block allocation failed')
 			}
-			ca := C.query_arrow_array_child_at(a, i64(i))
-			kind := child_kinds[i]
+			ca := C.query_arrow_array_child_at(a, i64(src_i))
+			kind := child_kinds[src_i]
 			esize := kind_elem_size(kind)
 			buf0 := C.query_arrow_buffer_at(ca, 0)
 			buf1 := C.query_arrow_buffer_at(ca, 1)
@@ -852,19 +1038,19 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 			stdatomic.store_u64(unsafe { &blk.refcount }, 1)
 			blk.kind = kind
 			blk.total_rows = rows
-			blk.nulls_total = child_nulls[i]
+			blk.nulls_total = child_nulls[src_i]
 			blk.elem_size = esize
 			blk.align_val = if esize > 1 { u64(esize) } else { u64(1) }
 			blk.is_foreign = true
 			blk.valid_ptr = unsafe { &u8(buf0) }
-			blk.base_bit_offset = child_total_off[i]
+			blk.base_bit_offset = child_total_off[src_i]
 			blk.foreign_owner = owner
 			if is_var {
 				blk.offsets_ptr = unsafe { &i32(buf1) }
 				blk.data_ptr = C.query_arrow_buffer_at(ca, 2)
 				if rows > 0 {
-					s0 := read_i32_unaligned(buf1, child_total_off[i])
-					en := read_i32_unaligned(buf1, child_total_off[i] + rows)
+					s0 := read_i32_unaligned(buf1, child_total_off[src_i])
+					en := read_i32_unaligned(buf1, child_total_off[src_i] + rows)
 					blk.data_len = int(en - s0)
 				}
 			} else {
@@ -872,10 +1058,9 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 			}
 			blk.logical_bytes = compute_block_logical_bytes(blk, rows)
 			batch_bytes += blk.logical_bytes
-			new_cols[i] = blk
+			new_cols[slot] = blk
 		}
 		C.query_arrow_move_array(unsafe { &owner.arr }, a)
-		C.query_arrow_release_schema(s)
 	}
 
 	ok = true
@@ -887,6 +1072,16 @@ pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowIm
 		bytes_total: batch_bytes
 		initialized: true
 	}
+}
+
+// import_arrow_batch validates and imports an Arrow C Data Interface struct batch ("+s").
+// Precondition: foreign Arrow arrays and metadata buffers are trusted, live, sufficiently sized in-process allocations.
+// On error: neither s nor a is released or modified (caller retains ownership).
+// On success: s is always released; a is released (.copy) or moved into a ref-counted foreign owner (.zero_copy_adopt).
+pub fn import_arrow_batch(mut s &C.ArrowSchema, mut a &C.ArrowArray, cfg ArrowImportConfig) !Batch {
+	batch := import_arrow_array_with_schema(s, mut a, cfg)!
+	C.query_arrow_release_schema(s)
+	return batch
 }
 
 // import_arrow_export imports from an ArrowBatchExport without exposing C types to callers.

@@ -119,6 +119,18 @@ then.error_code = "72001"
 then.category = "invalid_input"
 then.int_output = 72002
 
+[cases.optimizer-topn-pushdown-and-streaming-plan-classification]
+at = ["unit"]
+writes = []
+when.operation = "optimizer_topn_and_streaming"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 72021
+then.int_tertiary = 0
+then.bool_output = true
+then.bool_secondary = true
+
 [approval]
 behavior_ref = "dr2b:15c38f32f870"
 assurance_ref = "dr2a:6dc938e6ed1a"

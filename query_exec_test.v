@@ -2594,3 +2594,672 @@ fn test_regression_rev_adv_long_keys_double_opt_avg_max_batch_and_plan_join_spil
 		errors.destroy_error(err)
 	}
 }
+
+fn qe_assert_ac50_expr_matches_scalar(ep &Expr, b &columnar.Batch, proj []string, sem PlanSemantics, mut ctx bctx.Context) ! {
+	mut scalar_res := eval_expr(ep, b, sem)!
+	defer {
+		scalar_res.destroy()
+	}
+	sbv := scalar_res.bool_column_at(0)!
+	mut expected_ids := []i64{cap: b.row_count()}
+	defer {
+		unsafe { expected_ids.free() }
+	}
+	iv := b.column[i64]('id')!
+	for r in 0 .. b.row_count() {
+		v, ok := sbv.at(r)!
+		if ok && v {
+			id_v, _ := iv.at(r)!
+			expected_ids << id_v
+		}
+	}
+	mut p := scan_batch(b, qe_default_plan_cfg(sem.nan_policy))!
+	defer {
+		p.destroy()
+	}
+	p.filter(ep)!
+	p.project(proj)!
+	mut out := p.collect(mut ctx, qe_default_exec_cfg(32))!
+	defer {
+		out.destroy()
+	}
+	assert out.row_count() == expected_ids.len
+	out_iv := out.column[i64]('id')!
+	for r in 0 .. expected_ids.len {
+		got_id, ok := out_iv.at(r)!
+		assert ok && got_id == expected_ids[r]
+	}
+}
+
+fn qe_assert_ac51_topn_parity_case(b_ptrs []&columnar.Batch, d1 SortDirection, n1 NullOrder, off int, cnt int, ecfg ExecConfig, mut ctx bctx.Context) ! {
+	skeys := [
+		SortKey{ column: 'k1', direction: d1, nulls: n1 },
+		SortKey{ column: 'k2', direction: .desc, nulls: .nulls_first },
+	]
+	defer {
+		unsafe { skeys.free() }
+	}
+	mut p := scan_batches(b_ptrs, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p.destroy()
+	}
+	p.sort(skeys)!
+	p.limit(off, cnt)!
+	exp_before := p.explain()!
+	defer {
+		unsafe { exp_before.free() }
+	}
+	mut opt, rep := optimize_with_report(&p, OptimizerConfig{
+		mode:          .enabled
+		topn_pushdown: true
+	})!
+	defer {
+		opt.destroy()
+	}
+	exp_after := opt.explain()!
+	defer {
+		unsafe { exp_after.free() }
+	}
+	assert rep.topn_fused == 1
+	assert exp_before == exp_after
+	mut full_res := p.collect(mut ctx, ecfg)!
+	defer {
+		full_res.destroy()
+	}
+	mut topn_res := opt.collect(mut ctx, ecfg)!
+	defer {
+		topn_res.destroy()
+	}
+	assert topn_res.row_count() == full_res.row_count()
+	for r in 0 .. full_res.row_count() {
+		id1, ok1 := full_res.column[i64]('id')!.at(r)!
+		id2, ok2 := topn_res.column[i64]('id')!.at(r)!
+		assert ok1 == ok2 && id1 == id2
+		t1, to1 := full_res.string_column('pay')!.at(r)!
+		t2, to2 := topn_res.string_column('pay')!.at(r)!
+		assert to1 == to2 && (!to1 || t1.equals(t2))
+	}
+}
+
+fn qe_assert_ac51_reject_nan_case(nb &columnar.Batch, lim_cnt int, ecfg ExecConfig, mut ctx bctx.Context) ! {
+	mut p_nan := scan_batch(nb, qe_default_plan_cfg(.reject_nan))!
+	defer {
+		p_nan.destroy()
+	}
+	nk := [SortKey{ column: 'k', direction: .asc, nulls: .nulls_last }]
+	defer {
+		unsafe { nk.free() }
+	}
+	p_nan.sort(nk)!
+	p_nan.limit(0, lim_cnt)!
+	mut opt_nan := optimize(&p_nan, OptimizerConfig{
+		mode:          .enabled
+		topn_pushdown: true
+	})!
+	defer {
+		opt_nan.destroy()
+	}
+	if mut r1 := p_nan.collect(mut ctx, ecfg) {
+		r1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+	if mut r2 := opt_nan.collect(mut ctx, ecfg) {
+		r2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+}
+
+fn test_ac50_three_valued_bitmask_and_error_precedence_oracle() ! {
+	// 1) Kleene 3-valued NULL inside AND / OR / NOT and late-materialized Filter -> Project.
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'id', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 2, name: 'a', kind: .bool_t, requirement: .optional },
+		schema.FieldSpec{ id: 3, name: 'b', kind: .bool_t, requirement: .optional },
+		schema.FieldSpec{ id: 4, name: 'x', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 5, name: 'y', kind: .f64_t, requirement: .optional },
+		schema.FieldSpec{ id: 6, name: 'tag', kind: .string_t, requirement: .optional },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := schema.new_schema('ac50_tbl', schema.SchemaVersion{ major: 1 }, fields,
+		schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+	defer {
+		s.destroy()
+	}
+	// 145 rows spanning 3 u64 words, covering all 9 (a,b) combinations repeatedly + NULLs + zeros.
+	nrows := 145
+	mut bb := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:         nrows
+		max_string_bytes: 1024
+		nan_policy:       .allow_nan
+	})!
+	defer {
+		bb.destroy()
+	}
+	for r in 0 .. nrows {
+		bb.append_i64(0, i64(r))!
+		av := r % 3
+		bv := (r / 3) % 3
+		if av == 2 {
+			bb.append_null(1)!
+		} else {
+			bb.append_bool(1, av == 1)!
+		}
+		if bv == 2 {
+			bb.append_null(2)!
+		} else {
+			bb.append_bool(2, bv == 1)!
+		}
+		if r % 9 == 0 {
+			bb.append_null(3)!
+		} else {
+			bb.append_i64(3, i64((r % 11) - 3))!
+		}
+		if r % 10 == 0 {
+			bb.append_null(4)!
+		} else if r == 7 {
+			bb.append_f64(4, math.nan())!
+		} else {
+			bb.append_f64(4, f64(r % 20) - 5.0)!
+		}
+		if r % 6 == 0 {
+			bb.append_null(5)!
+		} else if (r & 1) == 0 {
+			bb.append_string(5, 'keep')!
+		} else {
+			bb.append_string(5, 'drop')!
+		}
+	}
+	mut full := bb.finish()!
+	defer {
+		full.destroy()
+	}
+	// Non-byte-aligned slice (offset 5, length 135) to stress word shifting & tail masking.
+	mut b := full.slice(5, 135)!
+	defer {
+		b.destroy()
+	}
+
+	mut eb := new_expr_builder(ExprBuilderConfig{ max_nodes: 64, max_depth: 16 })!
+	defer {
+		eb.destroy()
+	}
+	ca := eb.col('a')!
+	cb := eb.col('b')!
+	cx := eb.col('x')!
+	cy := eb.col('y')!
+	ct := eb.col('tag')!
+
+	// NOT(a AND b): TRUE when a=NULL, b=FALSE (because NULL AND FALSE = FALSE -> NOT FALSE = TRUE)!
+	// Also test (a OR b), ((x >= 0) AND (y < 10.0)) OR (tag == 'keep'), IS NULL(x), IS NOT NULL(y).
+	and_ab := eb.and(ca, cb)!
+	not_and_ab := eb.not(and_ab)!
+	or_ab := eb.or_expr(ca, cb)!
+	not_or_ab := eb.not(or_ab)!
+	l0 := eb.lit_i64(0)!
+	x_ge_0 := eb.ge(cx, l0)!
+	lf10 := eb.lit_f64(10.0)!
+	y_lt_10 := eb.lt(cy, lf10)!
+	xy_and := eb.and(x_ge_0, y_lt_10)!
+	lkeep := eb.lit_str('keep')!
+	t_eq := eb.eq(ct, lkeep)!
+	compound := eb.or_expr(xy_and, t_eq)!
+	is_n := eb.is_null(cx)!
+	is_nn := eb.is_not_null(cy)!
+	combo := eb.and(is_n, is_nn)!
+
+	mut e1 := eb.build(not_and_ab)!
+	mut e2 := eb.build(not_or_ab)!
+	mut e3 := eb.build(compound)!
+	mut e4 := eb.build(combo)!
+	defer {
+		e1.destroy()
+		e2.destroy()
+		e3.destroy()
+		e4.destroy()
+	}
+
+	sem := PlanSemantics{ nan_policy: .ieee_754, overflow_policy: .checked_error }
+	proj := ['id', 'tag']
+	defer {
+		unsafe { (&array(&proj)).free() }
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+
+	// Differential oracle: scalar eval_expr row-by-row vs vectorized exec_filter_batch AND Filter->Project.
+	expr_list := [&e1, &e2, &e3, &e4]
+	defer {
+		unsafe { expr_list.free() }
+	}
+	for ep in expr_list {
+		qe_assert_ac50_expr_matches_scalar(ep, &b, proj, sem, mut ctx)!
+	}
+
+	// 2) Short-circuit errors: FALSE AND (10 / x > 0) and TRUE OR (10 / x > 0) MUST NOT fail on x == 0;
+	// NULL AND (10 / x > 0) MUST fail with err_division_by_zero.
+	efields := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .bool_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'x', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 3, name: 'z', kind: .i64_t, requirement: .required },
+	]
+	defer {
+		unsafe { efields.free() }
+	}
+	mut es := schema.new_schema('ac50_err', schema.SchemaVersion{ major: 1 }, efields,
+		schema.SchemaLimits{ max_fields: 8, max_name_bytes: 16 })!
+	defer {
+		es.destroy()
+	}
+	mut ebb := columnar.new_batch_builder(&es, columnar.BatchConfig{
+		max_rows:   4
+		nan_policy: .allow_nan
+	})!
+	defer {
+		ebb.destroy()
+	}
+	ebb.append_bool(0, false)!
+	ebb.append_i64(1, 0)!
+	ebb.append_i64(2, 1)!
+	ebb.append_bool(0, true)!
+	ebb.append_i64(1, 2)!
+	ebb.append_i64(2, 1)!
+	mut eb_sc := ebb.finish()!
+	defer {
+		eb_sc.destroy()
+	}
+	mut eb2 := new_expr_builder(ExprBuilderConfig{ max_nodes: 32, max_depth: 16 })!
+	defer {
+		eb2.destroy()
+	}
+	ck := eb2.col('k')!
+	cx2 := eb2.col('x')!
+	c10 := eb2.lit_i64(10)!
+	c0 := eb2.lit_i64(0)!
+	div_x := eb2.div(c10, cx2)!
+	div_gt := eb2.gt(div_x, c0)!
+	sc_and := eb2.and(ck, div_gt)!
+	mut e_sc_and := eb2.build(sc_and)!
+	defer {
+		e_sc_and.destroy()
+	}
+	mut p_sc := scan_batch(&eb_sc, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_sc.destroy()
+	}
+	p_sc.filter(&e_sc_and)!
+	mut r_sc := p_sc.collect(mut ctx, qe_default_exec_cfg(4))!
+	defer {
+		r_sc.destroy()
+	}
+	assert r_sc.row_count() == 1
+
+	// TRUE OR (10 / x > 0) short-circuits on x == 0 without error.
+	mut ebb_or := columnar.new_batch_builder(&es, columnar.BatchConfig{
+		max_rows:   2
+		nan_policy: .allow_nan
+	})!
+	defer {
+		ebb_or.destroy()
+	}
+	ebb_or.append_bool(0, true)!
+	ebb_or.append_i64(1, 0)!
+	ebb_or.append_i64(2, 1)!
+	mut b_or := ebb_or.finish()!
+	defer {
+		b_or.destroy()
+	}
+	sc_or := eb2.or_expr(ck, div_gt)!
+	mut e_sc_or := eb2.build(sc_or)!
+	defer {
+		e_sc_or.destroy()
+	}
+	mut p_or := scan_batch(&b_or, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_or.destroy()
+	}
+	p_or.filter(&e_sc_or)!
+	mut r_or := p_or.collect(mut ctx, qe_default_exec_cfg(4))!
+	defer {
+		r_or.destroy()
+	}
+	assert r_or.row_count() == 1
+
+	// NULL AND (10 / x > 0) and NULL OR (10 / x > 0) MUST evaluate right and fail with err_division_by_zero.
+	mut ebb_nl := columnar.new_batch_builder(&es, columnar.BatchConfig{
+		max_rows:   2
+		nan_policy: .allow_nan
+	})!
+	defer {
+		ebb_nl.destroy()
+	}
+	ebb_nl.append_null(0)!
+	ebb_nl.append_i64(1, 0)!
+	ebb_nl.append_i64(2, 1)!
+	mut b_nl := ebb_nl.finish()!
+	defer {
+		b_nl.destroy()
+	}
+	mut p_nla := scan_batch(&b_nl, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_nla.destroy()
+	}
+	p_nla.filter(&e_sc_and)!
+	if mut out := p_nla.collect(mut ctx, qe_default_exec_cfg(4)) {
+		out.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_division_by_zero
+		errors.destroy_error(err)
+	}
+	mut p_nlo := scan_batch(&b_nl, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_nlo.destroy()
+	}
+	p_nlo.filter(&e_sc_or)!
+	if mut out := p_nlo.collect(mut ctx, qe_default_exec_cfg(4)) {
+		out.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_division_by_zero
+		errors.destroy_error(err)
+	}
+
+	// 3) First-error precedence across rows:
+	// row 0: (z + 1 > 0) [ok, true] AND (10 / x > 0) [div_by_zero on row 0!]
+	// row 1: (z + 1 > 0) [overflow on row 1 because z=max_i64!] AND (10 / x > 0) [ok]
+	// Scalar row-by-row hits row 0's err_division_by_zero FIRST; reversing rows hits err_overflow FIRST!
+	mut ebb_p := columnar.new_batch_builder(&es, columnar.BatchConfig{
+		max_rows:   2
+		nan_policy: .allow_nan
+	})!
+	defer {
+		ebb_p.destroy()
+	}
+	ebb_p.append_bool(0, true)!
+	ebb_p.append_i64(1, 0)!
+	ebb_p.append_i64(2, 5)!
+	ebb_p.append_bool(0, true)!
+	ebb_p.append_i64(1, 2)!
+	ebb_p.append_i64(2, max_i64)!
+	mut b_prec := ebb_p.finish()!
+	defer {
+		b_prec.destroy()
+	}
+	cz := eb2.col('z')!
+	c1 := eb2.lit_i64(1)!
+	z_add := eb2.add(cz, c1)!
+	z_gt := eb2.gt(z_add, c0)!
+	both_fallible := eb2.and(z_gt, div_gt)!
+	mut e_prec := eb2.build(both_fallible)!
+	defer {
+		e_prec.destroy()
+	}
+	mut p_prec := scan_batch(&b_prec, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_prec.destroy()
+	}
+	p_prec.filter(&e_prec)!
+	if mut out := p_prec.collect(mut ctx, qe_default_exec_cfg(4)) {
+		out.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_division_by_zero
+		errors.destroy_error(err)
+	}
+}
+
+fn test_ac51_topn_stable_heap_differential_oracle() ! {
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'id', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 2, name: 'k1', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 3, name: 'k2', kind: .f64_t, requirement: .optional },
+		schema.FieldSpec{ id: 4, name: 'pay', kind: .string_t, requirement: .optional },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := alloc_slot[schema.Schema]()!
+	unsafe {
+		*s = schema.new_schema('ac51_tbl', schema.SchemaVersion{ major: 1 }, fields,
+			schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }) or {
+			free_slot(s)
+			return err
+		}
+	}
+	defer {
+		s.destroy()
+		free_slot(s)
+	}
+	// Build 4 separate batches (200 rows total) with heavy duplicate keys, NULLs, -0.0/+0.0, NaN.
+	mut b_list := []columnar.Batch{cap: 4}
+	defer {
+		for i in 0 .. b_list.len {
+			b_list[i].destroy()
+		}
+		unsafe { (&array(&b_list)).free() }
+	}
+	mut x := u64(987654321)
+	for bi in 0 .. 4 {
+		mut bb := alloc_slot[columnar.BatchBuilder]()!
+		unsafe {
+			*bb = columnar.new_batch_builder(s, columnar.BatchConfig{
+				max_rows:         50
+				max_string_bytes: 512
+				nan_policy:       .allow_nan
+			}) or {
+				free_slot(bb)
+				return err
+			}
+		}
+		for r in 0 .. 50 {
+			gid := bi * 50 + r
+			x = x * 6364136223846793005 + 1442695040888963407
+			bb.append_i64(0, i64(gid))!
+			if gid % 11 == 0 {
+				bb.append_null(1)!
+			} else {
+				bb.append_i64(1, i64((x >> 32) % 9))!
+			}
+			if gid % 13 == 0 {
+				bb.append_null(2)!
+			} else if gid % 29 == 0 {
+				bb.append_f64(2, math.nan())!
+			} else if gid % 17 == 0 {
+				bb.append_f64(2, -0.0)!
+			} else {
+				bb.append_f64(2, f64((x >> 16) % 7))!
+			}
+			if gid % 5 == 0 {
+				bb.append_null(3)!
+			} else if (gid & 1) == 0 {
+				bb.append_string(3, 'p0')!
+			} else {
+				bb.append_string(3, 'p1')!
+			}
+		}
+		b_list << bb.finish()!
+		bb.destroy()
+		free_slot(bb)
+	}
+	b_ptrs := unsafe { [&b_list[0], &b_list[1], &b_list[2], &b_list[3]] }
+	defer {
+		unsafe { b_ptrs.free() }
+	}
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	ecfg := qe_default_exec_cfg(16)
+
+	// Test all 4 (ASC/DESC x NULLS_FIRST/NULLS_LAST) combinations + LIMIT 0 + OFFSET + overflow boundary.
+	dirs := [SortDirection.asc, .desc]
+	null_ords := [NullOrder.nulls_first, .nulls_last]
+	offsets := [0, 7, 195, max_int - 3]
+	counts := [0, 10, 25]
+	defer {
+		unsafe {
+			dirs.free()
+			null_ords.free()
+			offsets.free()
+			counts.free()
+		}
+	}
+	for d1 in dirs {
+		for n1 in null_ords {
+			for off in offsets {
+				for cnt in counts {
+					qe_assert_ac51_topn_parity_case(b_ptrs, d1, n1, off, cnt, ecfg, mut
+						ctx)!
+				}
+			}
+		}
+	}
+
+	// Verify .reject_nan parity on BOTH excluded key AND excluded non-key float columns (including LIMIT 0!).
+	nfields := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 2, name: 'other_f', kind: .f64_t, requirement: .optional },
+	]
+	defer {
+		unsafe { nfields.free() }
+	}
+	mut ns := schema.new_schema('ac51_nan', schema.SchemaVersion{ major: 1 }, nfields,
+		schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 })!
+	defer {
+		ns.destroy()
+	}
+	mut nbb := columnar.new_batch_builder(&ns, columnar.BatchConfig{
+		max_rows:   4
+		nan_policy: .allow_nan
+	})!
+	defer {
+		nbb.destroy()
+	}
+	nbb.append_i64(0, 1)!
+	nbb.append_f64(1, 1.0)!
+	nbb.append_i64(0, 999)!
+	nbb.append_f64(1, math.nan())!
+	mut nb := nbb.finish()!
+	defer {
+		nb.destroy()
+	}
+	lim_cnts := [0, 1]
+	defer {
+		unsafe { lim_cnts.free() }
+	}
+	for lim_cnt in lim_cnts {
+		qe_assert_ac51_reject_nan_case(&nb, lim_cnt, ecfg, mut ctx)!
+	}
+
+	// Verify Top-N uses O(K) budget (succeeds under tight budget where full sort fails).
+	mut p_mem := scan_batches(b_ptrs, qe_default_plan_cfg(.ieee_754))!
+	defer { p_mem.destroy() }
+	mk := [SortKey{ column: 'k1', direction: .asc, nulls: .nulls_last }]
+	defer { unsafe { mk.free() } }
+	p_mem.sort(mk)!
+	p_mem.limit(0, 5)!
+	mut opt_mem := optimize(&p_mem, OptimizerConfig{
+		mode:          .enabled
+		topn_pushdown: true
+	})!
+	defer { opt_mem.destroy() }
+	tight := ExecConfig{
+		batch_size:          5
+		memory_budget_bytes: 5120
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	}
+	if mut fr := p_mem.collect(mut ctx, tight) {
+		fr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_memory_budget_exceeded
+		errors.destroy_error(err)
+	}
+	mut tr := opt_mem.collect(mut ctx, tight)!
+	defer { tr.destroy() }
+	assert tr.row_count() == 5
+
+	// Verify offset + count overflow boundary (valid small offset + max_int count) matches full sort.
+	qe_assert_ac51_topn_parity_case(b_ptrs, .asc, .nulls_last, 2, max_int, ecfg, mut
+		ctx)!
+
+	// Verify projection_pushdown + topn_pushdown preserves .reject_nan on pruned non-key float
+	// AND on floating-point sort key.
+	mut p_pp := scan_batch(&nb, qe_default_plan_cfg(.reject_nan))!
+	defer { p_pp.destroy() }
+	nk_pp := [SortKey{ column: 'k', direction: .asc, nulls: .nulls_last }]
+	proj_k := ['k']
+	defer {
+		unsafe {
+			nk_pp.free()
+			(&array(&proj_k)).free()
+		}
+	}
+	p_pp.sort(nk_pp)!
+	p_pp.limit(0, 1)!
+	p_pp.project(proj_k)!
+	mut opt_pp := optimize(&p_pp, OptimizerConfig{
+		mode:                .enabled
+		projection_pushdown: true
+		topn_pushdown:       true
+	})!
+	defer { opt_pp.destroy() }
+	if mut rpp := opt_pp.collect(mut ctx, ecfg) {
+		rpp.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+
+	// Verify floating-point sort key with NaN fails with err_non_finite under .reject_nan.
+	mut p_fk := scan_batch(&nb, qe_default_plan_cfg(.reject_nan))!
+	defer { p_fk.destroy() }
+	fk_keys := [SortKey{ column: 'other_f', direction: .asc, nulls: .nulls_last }]
+	defer { unsafe { fk_keys.free() } }
+	p_fk.sort(fk_keys)!
+	p_fk.limit(0, 1)!
+	mut opt_fk := optimize(&p_fk, OptimizerConfig{
+		mode:          .enabled
+		topn_pushdown: true
+	})!
+	defer { opt_fk.destroy() }
+	if mut rfk := opt_fk.collect(mut ctx, ecfg) {
+		rfk.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+
+	// Verify LIMIT 0 reports peak_memory_bytes == 0 even under memory_budget_bytes == 1.
+	mut p_z := scan_batches(b_ptrs, qe_default_plan_cfg(.ieee_754))!
+	defer { p_z.destroy() }
+	p_z.sort(mk)!
+	p_z.limit(0, 0)!
+	mut opt_z := optimize(&p_z, OptimizerConfig{
+		mode:          .enabled
+		topn_pushdown: true
+	})!
+	defer { opt_z.destroy() }
+	mut cur_z := opt_z.execute(mut ctx, ExecConfig{
+		batch_size:          4
+		memory_budget_bytes: 1
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	defer { cur_z.destroy() }
+	assert cur_z.stats().peak_memory_bytes == 0
+}
