@@ -43,6 +43,7 @@ fn C.query_arrow_set_schema_release(s &C.ArrowSchema, cb QueryArrowReleaseSchema
 fn C.query_arrow_set_array_release(a &C.ArrowArray, cb QueryArrowReleaseArrayFn)
 fn C.query_arrow_move_schema(dst &C.ArrowSchema, src &C.ArrowSchema)
 fn C.query_arrow_move_array(dst &C.ArrowArray, src &C.ArrowArray)
+fn C.query_arrow_buffers_is_nil(a &C.ArrowArray) i32
 fn C.query_arrow_alloc_buffers(n i64) &voidptr
 fn C.query_arrow_assign_buffers(a &C.ArrowArray, bufs &voidptr, n i64)
 fn C.query_arrow_set_buffer_at(a &C.ArrowArray, idx i64, ptr voidptr)
@@ -638,6 +639,9 @@ pub fn validate_arrow_schema(s &C.ArrowSchema, cfg ArrowImportConfig) !schema.Sc
 		if cs.dictionary != unsafe { nil } {
 			return errors.new_literal(err_arrow_unsupported, .unsupported, 'child arrow dictionary unsupported')
 		}
+		if cs.n_children != 0 {
+			return errors.new_literal(err_arrow_abi, .corrupt, 'leaf child arrow schema must have zero children')
+		}
 		if cs.format == unsafe { nil } || cs.name == unsafe { nil } {
 			return errors.new_literal(err_arrow_abi, .corrupt, 'nil child arrow format or name')
 		}
@@ -699,14 +703,17 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 	if a.offset > i64(max_i32) || a.length > i64(max_i32) - a.offset {
 		return errors.new_literal(err_overflow, .invalid_input, 'arrow parent offset + length exceeds max_i32')
 	}
+	if a.null_count < -1 || a.null_count > a.length {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'invalid parent arrow null_count')
+	}
 	if a.null_count > 0 {
 		return errors.new_literal(err_arrow_unsupported, .unsupported, 'parent struct nulls unsupported')
 	}
-	if a.n_buffers > 0 && a.length > 0 {
-		pvalid := C.query_arrow_buffer_at(a, 0)
-		if pvalid != unsafe { nil } && count_nulls_in_range(unsafe { &u8(pvalid) }, int(a.offset), int(a.length)) > 0 {
-			return errors.new_literal(err_arrow_unsupported, .unsupported, 'parent struct validity bitmap nulls unsupported')
-		}
+	if a.n_buffers < 0 || a.n_buffers > 1 {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'invalid parent arrow buffer count')
+	}
+	if a.n_buffers > 0 && C.query_arrow_buffers_is_nil(a) != 0 {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'nil parent arrow buffers pointer')
 	}
 
 	n := int(s.n_children)
@@ -740,6 +747,9 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 		if cs.dictionary != unsafe { nil } || ca.dictionary != unsafe { nil } {
 			return errors.new_literal(err_arrow_unsupported, .unsupported, 'child arrow dictionary unsupported')
 		}
+		if cs.n_children != 0 || ca.n_children != 0 {
+			return errors.new_literal(err_arrow_abi, .corrupt, 'leaf child arrow schema or array must have zero children')
+		}
 		if cs.format == unsafe { nil } || cs.name == unsafe { nil } {
 			return errors.new_literal(err_arrow_abi, .corrupt, 'nil child arrow format or name')
 		}
@@ -747,6 +757,9 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 		fid_res := resolve_arrow_child_field_id(cs, i, cfg)!
 		if ca.offset < 0 || ca.length < 0 {
 			return errors.new_literal(err_arrow_abi, .corrupt, 'negative child arrow length or offset')
+		}
+		if ca.offset > max_i64 - ca.length {
+			return errors.new_literal(err_overflow, .invalid_input, 'child arrow offset + length overflow')
 		}
 		if a.offset > max_i64 - a.length {
 			return errors.new_literal(err_overflow, .invalid_input, 'arrow offset + length overflow')
@@ -766,8 +779,11 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 		}
 		is_var := kind == .string_t || kind == .bytes_t
 		req_bufs := if is_var { i64(3) } else { i64(2) }
-		if ca.n_buffers < req_bufs {
-			return errors.new_literal(err_arrow_abi, .corrupt, 'insufficient child arrow buffers')
+		if ca.n_buffers != req_bufs {
+			return errors.new_literal(err_arrow_abi, .corrupt, 'invalid child arrow buffer count')
+		}
+		if C.query_arrow_buffers_is_nil(ca) != 0 {
+			return errors.new_literal(err_arrow_abi, .corrupt, 'nil child arrow buffers pointer')
 		}
 		buf0 := C.query_arrow_buffer_at(ca, 0)
 		buf1 := C.query_arrow_buffer_at(ca, 1)
@@ -777,6 +793,33 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 		if ca.null_count > 0 && buf0 == unsafe { nil } {
 			return errors.new_literal(err_arrow_abi, .corrupt, 'non-zero null_count with nil validity buffer')
 		}
+
+		// Account minimum known column footprint (including any present validity bitmap)
+		// BEFORE scanning validity bits, offsets, UTF-8, or float payloads.
+		esize := kind_elem_size(kind)
+		mut col_bytes := u64(0)
+		if buf0 != unsafe { nil } && rows > 0 {
+			col_bytes = memory.checked_add_u64(col_bytes, u64(bitmap_byte_len(rows))) or {
+				return map_mem_err(err)
+			}
+		}
+		if is_var {
+			col_bytes = memory.checked_add_u64(col_bytes, (u64(rows) + 1) * 4) or {
+				return map_mem_err(err)
+			}
+		} else if kind == .bool_t {
+			col_bytes = memory.checked_add_u64(col_bytes, u64(bitmap_byte_len(rows))) or {
+				return map_mem_err(err)
+			}
+		} else {
+			col_bytes = memory.checked_add_u64(col_bytes, u64(rows) * u64(esize)) or {
+				return map_mem_err(err)
+			}
+		}
+		if col_bytes > cfg.max_bytes - total_footprint {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'arrow import exceeds max_bytes')
+		}
+
 		total_off := int(total_off_64)
 		actual_nulls := if buf0 != unsafe { nil } && rows > 0 {
 			count_nulls_in_range(unsafe { &u8(buf0) }, total_off, rows)
@@ -794,7 +837,6 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 			}
 		}
 
-		esize := kind_elem_size(kind)
 		if cfg.policy == .zero_copy_adopt && rows > 0 {
 			if esize > 1 && u64(buf1) % u64(esize) != 0 {
 				return errors.new_literal(err_arrow_abi, .corrupt, 'unaligned arrow buffer for zero_copy_adopt')
@@ -804,15 +846,16 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 			}
 		}
 
-		mut col_bytes := u64(0)
 		if is_var {
-			col_bytes += u64(rows + 1) * 4
 			if rows > 0 {
 				mut prev_off := read_i32_unaligned(buf1, total_off)
 				if prev_off < 0 {
 					return errors.new_literal(err_arrow_abi, .corrupt, 'negative arrow varwidth start offset')
 				}
 				buf2 := C.query_arrow_buffer_at(ca, 2)
+				if buf2 == unsafe { nil } && prev_off > 0 {
+					return errors.new_literal(err_arrow_abi, .corrupt, 'non-zero arrow varwidth offset with nil data buffer')
+				}
 				for r := 0; r < rows; r++ {
 					cur_off := read_i32_unaligned(buf1, total_off + r + 1)
 					if cur_off < prev_off {
@@ -826,7 +869,7 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 						col_bytes = memory.checked_add_u64(col_bytes, u64(slen)) or {
 							return map_mem_err(err)
 						}
-						if total_footprint + col_bytes > cfg.max_bytes {
+						if col_bytes > cfg.max_bytes - total_footprint {
 							return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'arrow import exceeds max_bytes')
 						}
 						if kind == .string_t && bitmap_is_valid(unsafe { &u8(buf0) }, total_off + r) {
@@ -840,27 +883,19 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 					prev_off = cur_off
 				}
 			}
-		} else if kind == .bool_t {
-			col_bytes += u64(bitmap_byte_len(rows))
-		} else {
-			col_bytes += u64(rows) * u64(esize)
-			if (kind == .f32_t || kind == .f64_t) && cfg.nan_policy == .reject_nan && rows > 0 {
-				for r := 0; r < rows; r++ {
-					if bitmap_is_valid(unsafe { &u8(buf0) }, total_off + r) {
-						finite := if kind == .f32_t {
-							math.is_finite(f64(read_f32_unaligned(buf1, total_off + r)))
-						} else {
-							math.is_finite(read_f64_unaligned(buf1, total_off + r))
-						}
-						if !finite {
-							return errors.new_literal(err_non_finite, .invalid_input, 'non-finite float in arrow column rejected by NaNPolicy.reject_nan')
-						}
+		} else if (kind == .f32_t || kind == .f64_t) && cfg.nan_policy == .reject_nan && rows > 0 {
+			for r := 0; r < rows; r++ {
+				if bitmap_is_valid(unsafe { &u8(buf0) }, total_off + r) {
+					finite := if kind == .f32_t {
+						math.is_finite(f64(read_f32_unaligned(buf1, total_off + r)))
+					} else {
+						math.is_finite(read_f64_unaligned(buf1, total_off + r))
+					}
+					if !finite {
+						return errors.new_literal(err_non_finite, .invalid_input, 'non-finite float in arrow column rejected by NaNPolicy.reject_nan')
 					}
 				}
 			}
-		}
-		if buf0 != unsafe { nil } && rows > 0 {
-			col_bytes += u64(bitmap_byte_len(rows))
 		}
 		total_footprint = memory.checked_add_u64(total_footprint, col_bytes) or {
 			return map_mem_err(err)
@@ -891,6 +926,14 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 		child_kinds[i] = kind
 		child_total_off[i] = total_off
 		child_nulls[i] = actual_nulls
+	}
+
+	if a.n_buffers > 0 && a.length > 0 {
+		pvalid := C.query_arrow_buffer_at(a, 0)
+		if pvalid != unsafe { nil }
+			&& count_nulls_in_range(unsafe { &u8(pvalid) }, int(a.offset), int(a.length)) > 0 {
+			return errors.new_literal(err_arrow_unsupported, .unsupported, 'parent struct validity bitmap nulls unsupported')
+		}
 	}
 
 	mut derived_sch := schema.new_schema('arrow_batch', schema.SchemaVersion{ major: 1 },
@@ -997,8 +1040,8 @@ pub fn import_arrow_array_with_schema(s &C.ArrowSchema, mut a &C.ArrowArray, cfg
 					} else {
 						es := blk.elem_size
 						unsafe {
-							vmemcpy(voidptr(u64(blk.data_ptr) + u64(r * es)),
-								voidptr(u64(buf1) + u64((total_off + r) * es)), es)
+							vmemcpy(voidptr(u64(blk.data_ptr) + u64(r) * u64(es)),
+								voidptr(u64(buf1) + u64(total_off + r) * u64(es)), es)
 						}
 					}
 				}

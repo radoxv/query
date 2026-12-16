@@ -4,6 +4,33 @@ All notable changes to `radoxv/query` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Arrow C Data & Stream ABI defensive hardening (`columnar/arrow_abi.h`,
+  `arrowstream/arrow_stream_abi.h`, `columnar/arrow.v`, `columnar/metadata.v`,
+  `columnar/batch.v`, `columnar/column.v`):** enforce `release = NULL` after
+  foreign release callbacks to prevent double-release when third-party callbacks
+  omit clearing `release`, guard self-move (`dst == src`) and `SIZE_MAX`
+  allocation arithmetic in C ABI helpers, make `bitmap_byte_len` overflow-free
+  through `max_i32`, eliminate UBSan null-pointer offset arithmetic on empty
+  sliced varwidth Arrow arrays and zero-length string views, reject non-zero
+  offsets into `NULL` varwidth data buffers, validate parent
+  `null_count`/`n_buffers`/`buffers`, exact child `n_buffers`/`n_children == 0`,
+  checked `offset + length`, and enforce `max_bytes` (including present validity
+  bitmaps) and metadata pair ceilings prior to scanning or pre-allocating.
+- **Spill frame field-ID ordering (`spill.v`):** reject zero or non-ascending
+  field IDs in `decode_batch_frame` fail-closed with `err_corrupt_spill` instead
+  of silently reordering/swapping columns after `codec.schema.new_schema` sorts
+  fields by ascending ID, and avoid `max_i32 + 64` overflow in `max_string_bytes`.
+- **External k-way merge chunk-reload budget reservation (`sort.v`):** track
+  `max_chunk_bytes` in `ExtSortMergeState` and reserve worst-case per-run reload
+  headroom (`ext_sort_worst_active_mem`, updated only on chunk reload) when
+  sizing output batches so runs transitioning from smaller initial chunks to
+  larger subsequent chunks (`<= max_chunk_bytes`) remain within
+  `memory_budget_bytes`.
+- **Dictionary `-gc none` error cleanup (`columnar/dictionary.v`):** destroy
+  caught `IError` values on vocabulary-fingerprint fallback paths.
+
 ## 0.3.0
 
 ### Added

@@ -2491,3 +2491,608 @@ fn test_ac56_dictionary_predicates_compact_remap_oracle() ! {
 		errors.destroy_error(err)
 	}
 }
+
+struct StickyReleaseCounter {
+mut:
+	calls int
+}
+
+fn sticky_release_schema_no_clear(s &C.ArrowSchema) {
+	if s != unsafe { nil } && s.private_data != unsafe { nil } {
+		mut cnt := unsafe { &StickyReleaseCounter(s.private_data) }
+		cnt.calls++
+	}
+	// Deliberately omits s.release = nil to verify double-release prevention.
+}
+
+fn sticky_release_array_no_clear(a &C.ArrowArray) {
+	if a != unsafe { nil } && a.private_data != unsafe { nil } {
+		mut cnt := unsafe { &StickyReleaseCounter(a.private_data) }
+		cnt.calls++
+	}
+	// Deliberately omits a.release = nil to verify double-release prevention.
+}
+
+fn noop_release_schema_h(s &C.ArrowSchema) {
+	C.query_arrow_set_schema_release(s, unsafe { nil })
+}
+
+fn noop_release_array_h(a &C.ArrowArray) {
+	C.query_arrow_set_array_release(a, unsafe { nil })
+}
+
+fn test_hardening_arrow_abi_double_release_ubsan_and_validation() ! {
+	// 0) Overflow-free bitmap_byte_len arithmetic across full [0, max_i32] domain.
+	assert bitmap_byte_len(0) == 1
+	assert bitmap_byte_len(1) == 1
+	assert bitmap_byte_len(8) == 1
+	assert bitmap_byte_len(9) == 2
+	assert bitmap_byte_len(max_i32 - 7) == 268_435_455
+	assert bitmap_byte_len(max_i32 - 6) == 268_435_456
+	assert bitmap_byte_len(max_i32) == 268_435_456
+
+	// 1) Buggy foreign release callbacks that forget to clear release = NULL must not double-release.
+	mut scnt := StickyReleaseCounter{}
+	mut acnt := StickyReleaseCounter{}
+	mut ss := C.ArrowSchema{
+		private_data: voidptr(&scnt)
+	}
+	mut sa := C.ArrowArray{
+		private_data: voidptr(&acnt)
+	}
+	C.query_arrow_set_schema_release(&ss, sticky_release_schema_no_clear)
+	C.query_arrow_set_array_release(&sa, sticky_release_array_no_clear)
+
+	// Self-move must be a safe no-op and must NOT clear release.
+	C.query_arrow_move_schema(&ss, &ss)
+	C.query_arrow_move_array(&sa, &sa)
+	assert C.query_arrow_schema_is_released(&ss) == 0
+	assert C.query_arrow_array_is_released(&sa) == 0
+
+	mut ss_ptr := &ss
+	mut sa_ptr := &sa
+	release_arrow_schema(mut ss_ptr)
+	release_arrow_schema(mut ss_ptr)
+	release_arrow_array(mut sa_ptr)
+	release_arrow_array(mut sa_ptr)
+	assert scnt.calls == 1
+	assert acnt.calls == 1
+	assert C.query_arrow_schema_is_released(&ss) != 0
+	assert C.query_arrow_array_is_released(&sa) != 0
+
+	// 2) Zero-row sliced Arrow string/bytes array with buf1 == NULL and a.offset > 0 must not trigger UBSan NULL+offset.
+	fields := [
+		schema.FieldSpec{ id: 1, name: 's', kind: .string_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'b', kind: .bytes_t, requirement: .optional },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut sch := own_slot[schema.Schema]()
+	unsafe {
+		*sch = schema.new_schema('h_arrow', schema.SchemaVersion{ major: 1 }, fields,
+			schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+	}
+	defer {
+		sch.destroy()
+		drop_slot(sch)
+	}
+	mut bb := own_slot[BatchBuilder]()
+	unsafe {
+		*bb = new_batch_builder(sch, BatchConfig{
+			max_rows:         4
+			max_string_bytes: 64
+			nan_policy:       .allow_nan
+		})!
+	}
+	defer {
+		bb.destroy()
+		drop_slot(bb)
+	}
+	b1 := [u8(1), 2]
+	b2 := [u8(3), 4]
+	defer {
+		unsafe {
+			b1.free()
+			b2.free()
+		}
+	}
+	bb.append_string(0, 'hello')!
+	bb.append_bytes(1, b1)!
+	bb.append_string(0, 'world')!
+	bb.append_bytes(1, b2)!
+	mut base_b := own_slot[Batch]()
+	unsafe {
+		*base_b = bb.finish()!
+	}
+	defer {
+		base_b.destroy()
+		drop_slot(base_b)
+	}
+
+	icfg := ArrowImportConfig{
+		policy:        .zero_copy_adopt
+		nan_policy:    .allow_nan
+		max_rows:      64
+		max_bytes:     1 << 16
+		schema_limits: schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+	}
+
+	// Empty sliced Arrow array (a.offset = 2, a.length = 0, child buf1 = NULL, buf2 = NULL).
+	mut exp_empty := own_slot[ArrowBatchExport]()
+	unsafe {
+		*exp_empty = export_arrow_batch(base_b)!
+	}
+	defer {
+		exp_empty.release()
+		drop_slot(exp_empty)
+	}
+	exp_empty.c_array.offset = 2
+	exp_empty.c_array.length = 0
+	mut c0_e := C.query_arrow_array_child_at(exp_empty.c_array, 0)
+	mut c1_e := C.query_arrow_array_child_at(exp_empty.c_array, 1)
+	C.query_arrow_set_buffer_at(c0_e, 1, unsafe { nil })
+	C.query_arrow_set_buffer_at(c0_e, 2, unsafe { nil })
+	C.query_arrow_set_buffer_at(c1_e, 1, unsafe { nil })
+	C.query_arrow_set_buffer_at(c1_e, 2, unsafe { nil })
+	mut empty_imp := import_arrow_export(mut exp_empty, icfg)!
+	defer {
+		empty_imp.destroy()
+	}
+	assert empty_imp.row_count() == 0
+	sv_e := empty_imp.string_column_at(0)!
+	bv_e := empty_imp.bytes_column_at(1)!
+	assert sv_e.len() == 0 && sv_e.offsets_ptr == unsafe { nil }
+	assert bv_e.len() == 0 && bv_e.offsets_ptr == unsafe { nil }
+
+	// 2b) Non-empty Arrow string array with valid empty string "" + NULL and NULL data buffer (buf2 == nil)
+	// under both .zero_copy_adopt and .copy exercises StringColumnView.at()/.value() nil-ptr empty-string path.
+	pols_h := [ArrowImportPolicy.zero_copy_adopt, .copy]
+	defer {
+		unsafe { pols_h.free() }
+	}
+	for pol in pols_h {
+		mut exp_es := own_slot[ArrowBatchExport]()
+		unsafe {
+			*exp_es = export_arrow_batch(base_b)!
+		}
+		defer {
+			exp_es.release()
+			drop_slot(exp_es)
+		}
+		mut z_offs := [i32(0), 0, 0]
+		mut z_valid := [u8(0b0000_0001)] // row 0 valid (""), row 1 NULL
+		defer {
+			unsafe {
+				z_offs.free()
+				z_valid.free()
+			}
+		}
+		mut c0_es := C.query_arrow_array_child_at(exp_es.c_array, 0)
+		c0_es.length = 2
+		c0_es.null_count = 1
+		C.query_arrow_set_buffer_at(c0_es, 0, voidptr(z_valid.data))
+		C.query_arrow_set_buffer_at(c0_es, 1, voidptr(z_offs.data))
+		C.query_arrow_set_buffer_at(c0_es, 2, unsafe { nil })
+		mut imp_es := import_arrow_export(mut exp_es, ArrowImportConfig{
+			policy:        pol
+			nan_policy:    .allow_nan
+			max_rows:      64
+			max_bytes:     1 << 16
+			schema_limits: schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 }
+		})!
+		defer {
+			imp_es.destroy()
+		}
+		sv_es := imp_es.string_column_at(0)!
+		ts0, ok0 := sv_es.at(0)!
+		assert ok0 && ts0.is_valid() && ts0.is_empty() && ts0.equals_str('')
+		assert ts0.ptr == unsafe { nil }
+		cloned0 := ts0.clone_string()!
+		assert cloned0 == ''
+		if v0 := sv_es.value(0) {
+			assert v0.is_empty() && v0.equals_str('') && v0.ptr == unsafe { nil }
+		} else {
+			assert false
+		}
+		_, ok1 := sv_es.at(1)!
+		assert !ok1
+		assert sv_es.value(1) == none
+	}
+
+	// 3) Varwidth array with non-zero start offset [8, 8] and NULL data buffer (buf2 == nil) must fail closed with err_arrow_abi.
+	mut exp_oob := own_slot[ArrowBatchExport]()
+	unsafe {
+		*exp_oob = export_arrow_batch(base_b)!
+	}
+	defer {
+		exp_oob.release()
+		drop_slot(exp_oob)
+	}
+	mut bad_offs := [i32(8), 8]
+	defer {
+		unsafe { bad_offs.free() }
+	}
+	exp_oob.c_array.length = 1
+	mut c0_oob := C.query_arrow_array_child_at(exp_oob.c_array, 0)
+	c0_oob.length = 1
+	C.query_arrow_set_buffer_at(c0_oob, 1, voidptr(bad_offs.data))
+	C.query_arrow_set_buffer_at(c0_oob, 2, unsafe { nil })
+	if mut bad := import_arrow_export(mut exp_oob, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	assert exp_oob.is_valid()
+
+	// 4) Malformed Arrow ABI structural invariants must all fail closed with err_arrow_abi leaving export untouched.
+	mut exp_m := own_slot[ArrowBatchExport]()
+	unsafe {
+		*exp_m = export_arrow_batch(base_b)!
+	}
+	defer {
+		exp_m.release()
+		drop_slot(exp_m)
+	}
+	// 4a) Parent null_count < -1
+	exp_m.c_array.null_count = -2
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	exp_m.c_array.null_count = 0
+	assert exp_m.is_valid()
+
+	// 4b) Parent n_buffers < 0 and > 1
+	orig_pbufs := exp_m.c_array.n_buffers
+	exp_m.c_array.n_buffers = -1
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	exp_m.c_array.n_buffers = 2
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	exp_m.c_array.n_buffers = orig_pbufs
+
+	// 4c) Child n_buffers != expected (both insufficient=2 and excess=5 on string child)
+	mut c0_m := C.query_arrow_array_child_at(exp_m.c_array, 0)
+	c0_m.n_buffers = 2
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	c0_m.n_buffers = 5
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	c0_m.n_buffers = 3
+
+	// 4d) Leaf child schema/array with n_children != 0
+	mut cs0_m := C.query_arrow_schema_child_at(exp_m.c_schema, 0)
+	cs0_m.n_children = 1
+	if mut bad_s := validate_arrow_schema(exp_m.c_schema, icfg) {
+		bad_s.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	cs0_m.n_children = 0
+
+	c0_m.n_children = -1
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	c0_m.n_children = 0
+
+	// 4e) Child offset + length overflow
+	orig_clen := c0_m.length
+	orig_coff := c0_m.offset
+	c0_m.offset = max_i64
+	c0_m.length = 2
+	if mut bad := import_arrow_export(mut exp_m, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	c0_m.offset = orig_coff
+	c0_m.length = orig_clen
+
+	// 4f) Isolated synthetic tests for nil buffers pointers (child and parent independently).
+	mut f_child_s := C.ArrowSchema{
+		format: &char(c'l')
+		name:   &char(c'x')
+		flags:  0
+	}
+	C.query_arrow_set_schema_release(&f_child_s, noop_release_schema_h)
+	mut f_child_s_ptr := &f_child_s
+	mut f_root_s := C.ArrowSchema{
+		format:     &char(c'+s')
+		name:       &char(c'')
+		n_children: 1
+		children:   &f_child_s_ptr
+	}
+	C.query_arrow_set_schema_release(&f_root_s, noop_release_schema_h)
+
+	// Child has n_buffers = 2 with buffers == NULL (parent has valid n_buffers = 1 with non-null buffers).
+	p_bufs := C.query_arrow_alloc_buffers(1)
+	defer {
+		unsafe { C.query_arrow_free(voidptr(p_bufs)) }
+	}
+	mut f_child_a := C.ArrowArray{
+		length:     0
+		null_count: 0
+		offset:     0
+		n_buffers:  2 // buffers == NULL!
+	}
+	C.query_arrow_set_array_release(&f_child_a, noop_release_array_h)
+	mut f_child_a_ptr := &f_child_a
+	mut f_root_a := C.ArrowArray{
+		length:     0
+		null_count: 0
+		offset:     0
+		n_children: 1
+		children:   &f_child_a_ptr
+	}
+	C.query_arrow_assign_buffers(&f_root_a, p_bufs, 1)
+	C.query_arrow_set_array_release(&f_root_a, noop_release_array_h)
+	mut frs_ptr := &f_root_s
+	mut fra_ptr := &f_root_a
+	if mut bad := import_arrow_batch(mut frs_ptr, mut fra_ptr, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	assert C.query_arrow_schema_is_released(&f_root_s) == 0
+	assert C.query_arrow_array_is_released(&f_root_a) == 0
+
+	// Parent has n_buffers = 1 with buffers == NULL (while child has valid non-null buffers).
+	c_bufs := C.query_arrow_alloc_buffers(2)
+	defer {
+		unsafe { C.query_arrow_free(voidptr(c_bufs)) }
+	}
+	C.query_arrow_assign_buffers(&f_child_a, c_bufs, 2)
+	mut f_root_a_pnil := C.ArrowArray{
+		length:     0
+		null_count: 0
+		offset:     0
+		n_buffers:  1 // buffers == NULL!
+		n_children: 1
+		children:   &f_child_a_ptr
+	}
+	C.query_arrow_set_array_release(&f_root_a_pnil, noop_release_array_h)
+	mut frap_ptr := &f_root_a_pnil
+	if mut bad := import_arrow_batch(mut frs_ptr, mut frap_ptr, icfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_arrow_abi
+		errors.destroy_error(err)
+	}
+	assert C.query_arrow_schema_is_released(&f_root_s) == 0
+	assert C.query_arrow_array_is_released(&f_root_a_pnil) == 0
+
+	// 4g) Arrow max_bytes preflight accounts for present validity bitmap BEFORE scanning float NaN payload
+	// (1-row f64 with bitmap = 9 bytes: max_bytes=8 must return err_limit_exceeded even with NaN + .reject_nan;
+	// max_bytes=9 reaches NaN check -> err_non_finite for NaN and succeeds for finite value).
+	f64_fields := [
+		schema.FieldSpec{ id: 1, name: 'x', kind: .f64_t, requirement: .optional },
+	]
+	defer {
+		unsafe { f64_fields.free() }
+	}
+	mut f64_sch := own_slot[schema.Schema]()
+	unsafe {
+		*f64_sch = schema.new_schema('f64_lim', schema.SchemaVersion{ major: 1 }, f64_fields,
+			schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 })!
+	}
+	defer {
+		f64_sch.destroy()
+		drop_slot(f64_sch)
+	}
+	mut f64_bb := own_slot[BatchBuilder]()
+	unsafe {
+		*f64_bb = new_batch_builder(f64_sch, BatchConfig{
+			max_rows:   1
+			nan_policy: .allow_nan
+		})!
+	}
+	defer {
+		f64_bb.destroy()
+		drop_slot(f64_bb)
+	}
+	f64_bb.append_f64(0, math.nan())!
+	mut nan_b := own_slot[Batch]()
+	unsafe {
+		*nan_b = f64_bb.finish()!
+	}
+	defer {
+		nan_b.destroy()
+		drop_slot(nan_b)
+	}
+	mut f64_fin_bb := own_slot[BatchBuilder]()
+	unsafe {
+		*f64_fin_bb = new_batch_builder(f64_sch, BatchConfig{
+			max_rows:   1
+			nan_policy: .allow_nan
+		})!
+	}
+	defer {
+		f64_fin_bb.destroy()
+		drop_slot(f64_fin_bb)
+	}
+	f64_fin_bb.append_f64(0, 1.5)!
+	mut fin_b := own_slot[Batch]()
+	unsafe {
+		*fin_b = f64_fin_bb.finish()!
+	}
+	defer {
+		fin_b.destroy()
+		drop_slot(fin_b)
+	}
+	mut all_valid_bm := [u8(0b0000_0001)]
+	defer {
+		unsafe { all_valid_bm.free() }
+	}
+	for pol in pols_h {
+		mut exp_nan := own_slot[ArrowBatchExport]()
+		unsafe {
+			*exp_nan = export_arrow_batch(nan_b)!
+		}
+		defer {
+			exp_nan.release()
+			drop_slot(exp_nan)
+		}
+		mut c0_nan := C.query_arrow_array_child_at(exp_nan.c_array, 0)
+		C.query_arrow_set_buffer_at(c0_nan, 0, voidptr(all_valid_bm.data))
+		// 1 byte under minimum (8B f64 + 1B bitmap = 9B) must fail err_limit_exceeded BEFORE NaN check.
+		if mut bad := import_arrow_export(mut exp_nan, ArrowImportConfig{
+			policy:        pol
+			nan_policy:    .reject_nan
+			max_rows:      4
+			max_bytes:     8
+			schema_limits: schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+		}) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_limit_exceeded
+			errors.destroy_error(err)
+		}
+		assert exp_nan.is_valid()
+		// Exact 9-byte limit passes preflight and hits NaN rejection.
+		if mut bad := import_arrow_export(mut exp_nan, ArrowImportConfig{
+			policy:        pol
+			nan_policy:    .reject_nan
+			max_rows:      4
+			max_bytes:     9
+			schema_limits: schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+		}) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_non_finite
+			errors.destroy_error(err)
+		}
+		assert exp_nan.is_valid()
+
+		// Finite 1-row f64 with present bitmap succeeds at exact max_bytes = 9.
+		mut exp_fin := own_slot[ArrowBatchExport]()
+		unsafe {
+			*exp_fin = export_arrow_batch(fin_b)!
+		}
+		defer {
+			exp_fin.release()
+			drop_slot(exp_fin)
+		}
+		mut c0_fin := C.query_arrow_array_child_at(exp_fin.c_array, 0)
+		C.query_arrow_set_buffer_at(c0_fin, 0, voidptr(all_valid_bm.data))
+		mut imp_fin := import_arrow_export(mut exp_fin, ArrowImportConfig{
+			policy:        pol
+			nan_policy:    .reject_nan
+			max_rows:      4
+			max_bytes:     9
+			schema_limits: schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+		})!
+		defer {
+			imp_fin.destroy()
+		}
+		fv, fok := imp_fin.column_at[f64](0)!.at(0)!
+		assert fok && fv == 1.5
+
+		// Parent validity bitmap scan also runs after child max_bytes preflight:
+		// 1-row f64 (8B) with parent bitmap null + null_count=-1 returns err_limit_exceeded at max_bytes=4,
+		// and err_arrow_unsupported at max_bytes=16.
+		mut exp_pnull := own_slot[ArrowBatchExport]()
+		unsafe {
+			*exp_pnull = export_arrow_batch(fin_b)!
+		}
+		defer {
+			exp_pnull.release()
+			drop_slot(exp_pnull)
+		}
+		mut pnull_bm := [u8(0)]
+		defer {
+			unsafe { pnull_bm.free() }
+		}
+		exp_pnull.c_array.null_count = -1
+		C.query_arrow_set_buffer_at(exp_pnull.c_array, 0, voidptr(pnull_bm.data))
+		if mut bad := import_arrow_export(mut exp_pnull, ArrowImportConfig{
+			policy:        pol
+			nan_policy:    .allow_nan
+			max_rows:      4
+			max_bytes:     4
+			schema_limits: schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+		}) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_limit_exceeded
+			errors.destroy_error(err)
+		}
+		assert exp_pnull.is_valid()
+		if mut bad := import_arrow_export(mut exp_pnull, ArrowImportConfig{
+			policy:        pol
+			nan_policy:    .allow_nan
+			max_rows:      4
+			max_bytes:     16
+			schema_limits: schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 }
+		}) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_arrow_unsupported
+			errors.destroy_error(err)
+		}
+		assert exp_pnull.is_valid()
+	}
+
+	// 5) Metadata huge n_pairs with tiny max_bytes fails closed without giant pre-allocation.
+	mut huge_meta := [u8(0), 0, 0, 0]
+	defer {
+		unsafe { huge_meta.free() }
+	}
+	write_i32_native(unsafe { &u8(huge_meta.data) }, 0, i32(500_000))
+	if _ := parse_arrow_field_id_metadata(unsafe { &char(huge_meta.data) }, 1_000_000, 32) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}

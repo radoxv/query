@@ -1099,7 +1099,7 @@ fn exec_topn_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &s
 	mut max_col_var_bytes := u64(0)
 	mut n_var_cols := u64(0)
 	mut fixed_out_bytes := u64(0)
-	vbytes := u64((out_n + 7) / 8)
+	vbytes := (u64(out_n) + 7) / 8
 	for ci in 0 .. all_cols {
 		ck := all_kinds[ci]
 		if ck == .string_t {
