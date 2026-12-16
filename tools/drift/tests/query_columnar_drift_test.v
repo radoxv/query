@@ -838,6 +838,98 @@ fn run_query_columnar_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			bool_sec = exp2.is_valid()
 		}
+		'dictionary_coded_pred_remap' {
+			mut sc := columnar.new_string_column(columnar.ColumnConfig{
+				max_rows:       6
+				max_data_bytes: 64
+				nan_policy:     .allow_nan
+				nullable:       true
+			})!
+			defer {
+				sc.destroy()
+			}
+			sc.append('a')!
+			sc.append_null()!
+			sc.append('b')!
+			sc.append('c')!
+			sc.append('b')!
+			sc.append('d')!
+			dcfg := columnar.DictConfig{
+				max_entries:    16
+				max_rows:       16
+				max_dict_bytes: 128
+				seed:           hash.HashSeed{ k0: 7, k1: 11 }
+			}
+			mut d1 := columnar.encode_string_column(sc.as_view()!, dcfg)!
+			defer {
+				d1.destroy()
+			}
+			// filter_range ['b', 'c'] inclusive -> rows [2, 3, 4] (NULL row 1 excluded).
+			mut sel_rng := d1.filter_range('b', 'c', true, true)!
+			defer {
+				sel_rng.destroy()
+			}
+			for i := 0; i < sel_rng.len(); i++ {
+				items_out << json2.Any(i64(sel_rng.at(i)!))
+			}
+			// .ne 'b' excludes both 'b' rows AND NULL row 1 -> rows [0, 3, 5] (len 3).
+			mut sel_ne := d1.filter_cmp(.ne, 'b')!
+			defer {
+				sel_ne.destroy()
+			}
+			mut comp := d1.compact_codes(&sel_rng)!
+			defer {
+				comp.destroy()
+			}
+			mut cdec := comp.decode()!
+			defer {
+				cdec.destroy()
+			}
+			// Merge d1 (6 rows) + second 1-row dictionary ['e'] -> 7 rows total.
+			dv2 := ['e', 'b']
+			c2 := [i32(0)]
+			defer {
+				unsafe {
+					(&array(&dv2)).free()
+					c2.free()
+				}
+			}
+			mut d2 := columnar.string_dict_from_parts(dv2, c2, unsafe { nil }, dcfg)!
+			defer {
+				d2.destroy()
+			}
+			mut merged := columnar.merge_string_dictionaries(&d1, &d2, dcfg)!
+			defer {
+				merged.destroy()
+			}
+			int_out = i64(merged.len())
+			mut mdec := merged.decode()!
+			defer {
+				mdec.destroy()
+			}
+			ts_last, ok_last := mdec.at(6)!
+			bool_out = sel_ne.len() == 3 && cdec.len() == 3 && ok_last && ts_last.equals_str('e')
+
+			// Negative checks: .unset op -> 72101; unmapped apply_remap -> 72111.
+			if mut bad_op := d1.filter_cmp(.unset, 'a') {
+				bad_op.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut rmap := columnar.build_string_dict_remap(&d2, &d1, dcfg.seed)!
+			defer {
+				rmap.destroy()
+			}
+			_, mapped_e := rmap.map_code(0)!
+			if mut bad_rm := d2.apply_remap(&d1, &rmap) {
+				bad_rm.destroy()
+			} else {
+				int_ter = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = !mapped_e && merged.dict_len() == 5
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -890,6 +982,7 @@ fn test_query_columnar_contract() ! {
 		'batch-budget-rollback-and-single-lease-lifecycle',
 		'columnar-unset-policy-and-zero-value-rejected',
 		'arrow-field-id-metadata-preserve-swapped-and-stripped',
+		'dictionary-coded-predicates-compact-and-remap',
 	]
 	defer {
 		unsafe { cases.free() }

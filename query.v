@@ -12,7 +12,7 @@ import math
 import query.columnar
 
 // version is the current library release version matching v.mod.
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 
 // RecordBatch is the canonical semantic alias for columnar.Batch.
 pub type RecordBatch = columnar.Batch

@@ -131,8 +131,8 @@ See [`examples/basic/main.v`](examples/basic/main.v) for a full tour across
 
 | Module | Import | Summary |
 | :--- | :--- | :--- |
-| [Columnar](docs/modules/columnar.md) | `import query.columnar` | 64-byte-aligned `Column[T]`/`BoolColumn`/`StringColumn`/`BytesColumn`, `Batch`, `Selection`, `compact_mask`, dictionaries, Arrow C Data Interface with `radoxv.field_id.v1` metadata |
-| [Query](docs/modules/query.md) | `import query` | Kleene 3-valued `Expr`/`ExprBuilder`, word-granular `[]u64` filter bitmasks & late materialization, `Plan`, `Optimizer` (incl. opt-in stable Top-N), `BatchCursor`, lazy `PullCursor`/`SourceRef`, hash agg/join, spill, `flow` bridge, `ExternalEngineRef` |
+| [Columnar](docs/modules/columnar.md) | `import query.columnar` | 64-byte-aligned `Column[T]`/`BoolColumn`/`StringColumn`/`BytesColumn`, `Batch`, `Selection`, `compact_mask`, dictionary-coded predicates/compaction/remap (`StringDictionary`/`IntDictionary`/`DictRemap`), Arrow C Data Interface with `radoxv.field_id.v1` metadata |
+| [Query](docs/modules/query.md) | `import query` | Kleene 3-valued `Expr`/`ExprBuilder`, word-granular `[]u64` filter bitmasks & late materialization, `Plan`, `Optimizer` (incl. opt-in stable Top-N), `BatchCursor`, lazy `PullCursor`/`SourceRef`, external k-way merge sort, direct-addressed integer & SipHash aggregation, Bloom-filtered & adaptive radix spill joins, CRC32C spill, `flow` bridge, `ExternalEngineRef` |
 | [Arrow Stream](docs/modules/arrowstream.md) | `import query.arrowstream` | Apache Arrow C Stream Interface (`ArrowArrayStream`) export/import over `PullCursor`, `SourceRef`, and `Batch` with independent ref-counted array lifetimes |
 
 ## Scope & Limits
@@ -151,7 +151,7 @@ See [`examples/basic/main.v`](examples/basic/main.v) for a full tour across
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 38
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 43
 cases). Install dependencies in `~/.vmodules` or as sibling checkouts.
 
 ```sh

@@ -83,7 +83,7 @@ tsan: vmod-shim
 ext-probe: vmod-shim
 	@tmp='$(CURDIR)/.build/ext-probe.'$$$$; mkdir "$$tmp"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	printf 'module main\nimport math\nimport os\nimport query\nimport query.arrowstream\nimport query.columnar\nfn main() {\n\tassert query.version == "$(VERSION)"\n\t_ = math.is_finite(1.0)\n\t_ = os.temp_dir\n\t_ = columnar.NaNPolicy.allow_nan\n\t_ = columnar.ArrowFieldIdPolicy.preserve_required\n\t_ = query.JoinKind.inner\n\t_ = query.err_blocking_plan\n\t_ = arrowstream.err_stream_abi\n}\n' > "$$tmp/shadow_probe.v"; \
+	printf 'module main\nimport math\nimport os\nimport query\nimport query.arrowstream\nimport query.columnar\nfn main() {\n\tassert query.version == "$(VERSION)"\n\t_ = math.is_finite(1.0)\n\t_ = os.temp_dir\n\t_ = columnar.NaNPolicy.allow_nan\n\t_ = columnar.ArrowFieldIdPolicy.preserve_required\n\t_ = columnar.DictCmpOp.eq\n\t_ = query.JoinKind.inner\n\t_ = query.err_blocking_plan\n\t_ = arrowstream.err_stream_abi\n}\n' > "$$tmp/shadow_probe.v"; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -check "$$tmp/shadow_probe.v"; \
 	printf '%s\n' \
 		'module main' \

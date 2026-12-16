@@ -3263,3 +3263,1373 @@ fn test_ac51_topn_stable_heap_differential_oracle() ! {
 	defer { cur_z.destroy() }
 	assert cur_z.stats().peak_memory_bytes == 0
 }
+
+fn qe_xorshift64(mut s &u64) u64 {
+	mut x := unsafe { *s }
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	unsafe {
+		*s = x
+	}
+	return x
+}
+
+fn qe_canonical_join_rows(b &columnar.Batch) ![]string {
+	rc := b.row_count()
+	cc := b.column_count()
+	mut out := []string{cap: rc}
+	mut ok := false
+	defer {
+		if !ok {
+			for oi in 0 .. out.len {
+				if out[oi].len > 0 {
+					unsafe { out[oi].free() }
+				}
+			}
+			if out.cap > 0 {
+				unsafe { (&array(&out)).free() }
+			}
+		}
+	}
+	for r := 0; r < rc; r++ {
+		mut sb := alloc_slot[QueryStrBuf]()!
+		unsafe {
+			*sb = new_query_str_buf(64)
+		}
+		mut sb_ok := false
+		defer {
+			if !sb_ok {
+				sb.destroy()
+			}
+			free_slot(sb)
+		}
+		for ci := 0; ci < cc; ci++ {
+			if ci > 0 {
+				sb.append_str('|')
+			}
+			fv := b.field_at(ci)!
+			match fv.kind {
+				.i64_t {
+					if v := b.column_at[i64](ci)!.value(r) {
+						sb.append_i64(v)
+					} else {
+						sb.append_str('N')
+					}
+				}
+				.i32_t {
+					if v := b.column_at[i32](ci)!.value(r) {
+						sb.append_i64(i64(v))
+					} else {
+						sb.append_str('N')
+					}
+				}
+				.u64_t {
+					if v := b.column_at[u64](ci)!.value(r) {
+						sb.append_u64(v)
+					} else {
+						sb.append_str('N')
+					}
+				}
+				.f64_t {
+					if v := b.column_at[f64](ci)!.value(r) {
+						sb.append_u64(canon_f64_bits(v))
+					} else {
+						sb.append_str('N')
+					}
+				}
+				.string_t {
+					if ts := b.string_column_at(ci)!.value(r) {
+						s := ts.clone_string()!
+						sb.append_str(s)
+						if s.len > 0 {
+							unsafe { s.free() }
+						}
+					} else {
+						sb.append_str('N')
+					}
+				}
+				else {
+					sb.append_str('?')
+				}
+			}
+		}
+		sb_ok = true
+		out << sb.to_string_and_destroy()
+	}
+	out.sort()
+	ok = true
+	return out
+}
+
+fn qe_assert_same_row_multiset(a &columnar.Batch, b &columnar.Batch) ! {
+	assert a.row_count() == b.row_count()
+	assert a.column_count() == b.column_count()
+	mut sa := qe_canonical_join_rows(a)!
+	mut sb := qe_canonical_join_rows(b)!
+	defer {
+		free_string_slice(mut sa)
+		free_string_slice(mut sb)
+	}
+	assert sa.len == sb.len
+	for i := 0; i < sa.len; i++ {
+		assert sa[i] == sb[i]
+	}
+}
+
+struct QeStreamSortGen {
+mut:
+	s       &schema.Schema = unsafe { nil }
+	total   int
+	emitted int
+	chunk   int
+}
+
+fn qe_stream_sort_cb(mut ctx bctx.Context, ud voidptr) !(columnar.Batch, bool) {
+	_ = ctx
+	mut g := unsafe { &QeStreamSortGen(ud) }
+	if g.emitted >= g.total {
+		return columnar.Batch{}, false
+	}
+	rem := g.total - g.emitted
+	take := if rem < g.chunk { rem } else { g.chunk }
+	mut bb := alloc_slot[columnar.BatchBuilder]()!
+	unsafe {
+		*bb = columnar.new_batch_builder(g.s, columnar.BatchConfig{
+			max_rows:         take
+			max_string_bytes: u64(take) * 16 + 16
+			nan_policy:       .allow_nan
+		}) or {
+			free_slot(bb)
+			return err
+		}
+	}
+	defer {
+		bb.destroy()
+		free_slot(bb)
+	}
+	for i := 0; i < take; i++ {
+		ord := g.emitted + i
+		if ord % 11 == 0 {
+			bb.append_null(0)!
+		} else {
+			bb.append_i64(0, i64((ord * 37) % 19) - 9)!
+		}
+		if ord % 5 == 0 {
+			bb.append_string(1, 'aa')!
+		} else if ord % 5 == 1 {
+			bb.append_string(1, 'bb')!
+		} else if ord % 5 == 2 {
+			bb.append_null(1)!
+		} else {
+			bb.append_string(1, 'cc')!
+		}
+		bb.append_i64(2, i64(ord))!
+		bb.append_f64(3, if ord % 7 == 0 { -0.0 } else { f64(ord) * 0.25 })!
+	}
+	g.emitted += take
+	res := bb.finish()!
+	return res, true
+}
+
+fn test_ac52_external_kway_merge_sort_oracle_and_cleanup() ! {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'tag', kind: .string_t, requirement: .optional },
+		schema.FieldSpec{ id: 3, name: 'ord', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 4, name: 'val', kind: .f64_t, requirement: .optional },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := alloc_slot[schema.Schema]()!
+	unsafe {
+		*s = schema.new_schema('ac52_s', schema.SchemaVersion{ major: 1 }, fields,
+			schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+	}
+	defer {
+		s.destroy()
+		free_slot(s)
+	}
+	n := 450
+	mut gen_ref := alloc_slot[QeStreamSortGen]()!
+	unsafe {
+		*gen_ref = QeStreamSortGen{
+			s:     s
+			total: n
+			chunk: 64
+		}
+	}
+	defer {
+		free_slot(gen_ref)
+	}
+	mut ref_batches := []columnar.Batch{cap: 16}
+	defer {
+		for ri in 0 .. ref_batches.len {
+			ref_batches[ri].destroy()
+		}
+		if ref_batches.cap > 0 {
+			unsafe { (&array(&ref_batches)).free() }
+		}
+	}
+	for {
+		b, ok := qe_stream_sort_cb(mut ctx, voidptr(gen_ref))!
+		if !ok {
+			break
+		}
+		ref_batches << b
+	}
+	mut full_b := alloc_slot[columnar.Batch]()!
+	unsafe {
+		*full_b = concat_batches_with_schema(ref_batches, s, .allow_nan)!
+	}
+	defer {
+		full_b.destroy()
+		free_slot(full_b)
+	}
+
+	skeys := [
+		SortKey{ column: 'k', direction: .desc, nulls: .nulls_first },
+		SortKey{ column: 'tag', direction: .asc, nulls: .nulls_last },
+	]
+	defer {
+		unsafe { skeys.free() }
+	}
+
+	// Reference in-memory stable sort.
+	mut p_ref := scan_batch(full_b, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_ref.destroy()
+	}
+	p_ref.sort(skeys)!
+	mut ref_res := p_ref.collect(mut ctx, ExecConfig{
+		batch_size:          64
+		memory_budget_bytes: 4 << 20
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	defer {
+		ref_res.destroy()
+	}
+	assert ref_res.row_count() == n
+
+	// 1) Multi-pass spill_memory_codec under tight 3072B budget (forces multiple runs + k-way merge).
+	mut p_mem := scan_batch(full_b, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_mem.destroy()
+	}
+	p_mem.sort(skeys)!
+	mut mem_cur := alloc_slot[BatchCursor]()!
+	unsafe {
+		*mem_cur = p_mem.execute(mut ctx, ExecConfig{
+			batch_size:          32
+			memory_budget_bytes: 3072
+			spill_policy:        .spill_memory_codec
+			max_spill_bytes:     4 << 20
+			hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+		})!
+	}
+	defer {
+		mem_cur.destroy()
+		free_slot(mem_cur)
+	}
+	assert mem_cur.stats().spilled_batches > 0
+	assert mem_cur.stats().spilled_bytes > 0
+	mut mem_chunks := []columnar.Batch{cap: 32}
+	defer {
+		for mi in 0 .. mem_chunks.len {
+			mem_chunks[mi].destroy()
+		}
+		if mem_chunks.cap > 0 {
+			unsafe { (&array(&mem_chunks)).free() }
+		}
+	}
+	for {
+		b, ok := mem_cur.next(mut ctx)!
+		if !ok {
+			break
+		}
+		assert b.row_count() > 0 && b.row_count() <= 32
+		append_batch_owned(mut mem_chunks, b)
+	}
+	mut mem_res := concat_batches_with_schema(mem_chunks, s, .allow_nan)!
+	defer {
+		mem_res.destroy()
+	}
+	assert mem_res.row_count() == n
+	for r := 0; r < n; r++ {
+		o1, _ := mem_res.column[i64]('ord')!.at(r)!
+		o2, _ := ref_res.column[i64]('ord')!.at(r)!
+		assert o1 == o2
+	}
+
+	// 2) Streaming scan_source -> spill_to_dir using os.temp_dir() + os.path_separator + 0 leftover files.
+	tmp_base := os.temp_dir()
+	spill_dir := '${tmp_base}${os.path_separator}qtest_ac52_${os.getpid()}'
+	defer {
+		os.rmdir(spill_dir) or { errors.destroy_error(err) }
+		unsafe { spill_dir.free() }
+		if tmp_base.len > 0 {
+			unsafe { tmp_base.free() }
+		}
+	}
+	spill_ensure_dir(spill_dir)!
+	mut gen_s := alloc_slot[QeStreamSortGen]()!
+	unsafe {
+		*gen_s = QeStreamSortGen{
+			s:     s
+			total: n
+			chunk: 50
+		}
+	}
+	defer {
+		free_slot(gen_s)
+	}
+	fsrc := flow.new_source_ref[columnar.Batch](qe_stream_sort_cb, voidptr(gen_s))!
+	mut p_dir := scan_source(s, fsrc, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_dir.destroy()
+	}
+	p_dir.sort(skeys)!
+	mut dir_res := p_dir.collect(mut ctx, ExecConfig{
+		batch_size:          40
+		memory_budget_bytes: 3072
+		spill_policy:        .spill_to_dir
+		spill_dir:           spill_dir
+		max_spill_bytes:     4 << 20
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	defer {
+		dir_res.destroy()
+	}
+	assert dir_res.row_count() == n
+	for r := 0; r < n; r++ {
+		o1, _ := dir_res.column[i64]('ord')!.at(r)!
+		o2, _ := ref_res.column[i64]('ord')!.at(r)!
+		assert o1 == o2
+	}
+	rem_files := os.ls(spill_dir)!
+	assert rem_files.len == 0
+	unsafe { (&array(&rem_files)).free() }
+
+	// 3) Early close on lazy external sort cursor unlinks all temp spill files cleanly.
+	mut p_early := scan_batch(full_b, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_early.destroy()
+	}
+	p_early.sort(skeys)!
+	mut early_cur := p_early.execute(mut ctx, ExecConfig{
+		batch_size:          16
+		memory_budget_bytes: 3072
+		spill_policy:        .spill_to_dir
+		spill_dir:           spill_dir
+		max_spill_bytes:     4 << 20
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	mut b_first, has_first := early_cur.next(mut ctx)!
+	assert has_first && b_first.row_count() > 0
+	b_first.destroy()
+	early_cur.close()
+	rem_early := os.ls(spill_dir)!
+	assert rem_early.len == 0
+	unsafe { (&array(&rem_early)).free() }
+
+	// 4) Negative checks: forbid_spill -> 72014, max_spill_bytes -> 72007 (+ 0 leftovers), tiny budget -> 72014, canceled ctx -> 72011.
+	mut p_neg := scan_batch(full_b, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_neg.destroy()
+	}
+	p_neg.sort(skeys)!
+	if mut bad1 := p_neg.collect(mut ctx, ExecConfig{
+		batch_size:          32
+		memory_budget_bytes: 3072
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})
+	{
+		bad1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_memory_budget_exceeded
+		errors.destroy_error(err)
+	}
+	if mut bad2 := p_neg.collect(mut ctx, ExecConfig{
+		batch_size:          32
+		memory_budget_bytes: 3072
+		spill_policy:        .spill_to_dir
+		spill_dir:           spill_dir
+		max_spill_bytes:     128
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})
+	{
+		bad2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	rem_cap := os.ls(spill_dir)!
+	assert rem_cap.len == 0
+	unsafe { (&array(&rem_cap)).free() }
+
+	if mut bad3 := p_neg.collect(mut ctx, ExecConfig{
+		batch_size:          32
+		memory_budget_bytes: 32
+		spill_policy:        .spill_to_dir
+		spill_dir:           spill_dir
+		max_spill_bytes:     1 << 20
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})
+	{
+		bad3.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_memory_budget_exceeded
+		errors.destroy_error(err)
+	}
+
+	mut cctx, mut csrc := bctx.with_cancel_bounded(mut ctx, 4, 4)!
+	defer {
+		csrc.close()
+		cctx.destroy()
+	}
+	csrc.cancel()
+	if mut bad4 := p_neg.collect(mut cctx, ExecConfig{
+		batch_size:          32
+		memory_budget_bytes: 3072
+		spill_policy:        .spill_to_dir
+		spill_dir:           spill_dir
+		max_spill_bytes:     1 << 20
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})
+	{
+		bad4.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+
+	// 5) .reject_nan on a non-key float column rejects with err_non_finite even under spill.
+	mut bb_nan := columnar.new_batch_builder(s, columnar.BatchConfig{
+		max_rows:         4
+		max_string_bytes: 32
+		nan_policy:       .allow_nan
+	})!
+	defer {
+		bb_nan.destroy()
+	}
+	bb_nan.append_i64(0, 2)!
+	bb_nan.append_string(1, 'a')!
+	bb_nan.append_i64(2, 0)!
+	bb_nan.append_f64(3, 1.0)!
+	bb_nan.append_i64(0, 1)!
+	bb_nan.append_string(1, 'b')!
+	bb_nan.append_i64(2, 1)!
+	bb_nan.append_f64(3, math.nan())!
+	mut nan_b := bb_nan.finish()!
+	defer {
+		nan_b.destroy()
+	}
+	mut p_nan := scan_batch(&nan_b, qe_default_plan_cfg(.reject_nan))!
+	defer {
+		p_nan.destroy()
+	}
+	p_nan.sort(skeys)!
+	if mut bad_nan := p_nan.collect(mut ctx, ExecConfig{
+		batch_size:          2
+		memory_budget_bytes: 2048
+		spill_policy:        .spill_memory_codec
+		max_spill_bytes:     1 << 20
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})
+	{
+		bad_nan.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+}
+
+fn test_ac53_direct_addressed_aggregate_differential_oracle() ! {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	sem := PlanSemantics{
+		nan_policy:      .ieee_754
+		overflow_policy: .checked_error
+	}
+	ecfg := ExecConfig{
+		batch_size:          16
+		memory_budget_bytes: 1 << 20
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 3, k1: 7 }
+	}
+	gkeys := ['k']
+	aggs := [
+		AggSpec{ kind: .count_all, output_name: 'cnt' },
+		AggSpec{ kind: .sum, input_col: 'v', output_name: 'sv' },
+		AggSpec{ kind: .avg, input_col: 'v', output_name: 'av' },
+		AggSpec{ kind: .min, input_col: 's', output_name: 'ms' },
+		AggSpec{ kind: .max, input_col: 's', output_name: 'xs' },
+	]
+	defer {
+		unsafe {
+			(&array(&gkeys)).free()
+			aggs.free()
+		}
+	}
+
+	// Test dense i64 near min_i64, dense i64 near max_i64, dense negative i32 + NULLs, dense u64 near max_u64, and sparse full-range i64 (min_i64..max_i64).
+	i64_cases := [
+		[min_i64, min_i64 + 1, min_i64, min_i64 + 5, min_i64 + 1],
+		[max_i64 - 4, max_i64, max_i64 - 4, max_i64 - 1, max_i64],
+		[min_i64, max_i64, 0, min_i64, max_i64], // span == max_u64 -> fallback to HashMap without signed overflow!
+		[i64(-10), -5, -10, 0, 5, -5],
+	]
+	defer {
+		for c in i64_cases {
+			unsafe { c.free() }
+		}
+		unsafe { (&array(&i64_cases)).free() }
+	}
+
+	f_i64 := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'v', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 3, name: 's', kind: .string_t, requirement: .optional },
+	]
+	defer {
+		unsafe { f_i64.free() }
+	}
+	mut sch_i64 := alloc_slot[schema.Schema]()!
+	unsafe {
+		*sch_i64 = schema.new_schema('ac53_64', schema.SchemaVersion{ major: 1 }, f_i64,
+			schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+	}
+	defer {
+		sch_i64.destroy()
+		free_slot(sch_i64)
+	}
+	out_f_i64 := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'cnt', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 3, name: 'sv', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 4, name: 'av', kind: .f64_t, requirement: .optional },
+		schema.FieldSpec{ id: 5, name: 'ms', kind: .string_t, requirement: .optional },
+		schema.FieldSpec{ id: 6, name: 'xs', kind: .string_t, requirement: .optional },
+	]
+	defer {
+		unsafe { out_f_i64.free() }
+	}
+	mut out_s64 := alloc_slot[schema.Schema]()!
+	unsafe {
+		*out_s64 = schema.new_schema('ac53_64_out', schema.SchemaVersion{ major: 1 }, out_f_i64,
+			schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+	}
+	defer {
+		out_s64.destroy()
+		free_slot(out_s64)
+	}
+
+	key_idx := [0]
+	key_k64 := [schema.FieldKind.i64_t]
+	agg_ci := [-1, 1, 1, 2, 2]
+	agg_ik := [schema.FieldKind.unset, .i64_t, .i64_t, .string_t, .string_t]
+	defer {
+		unsafe {
+			key_idx.free()
+			key_k64.free()
+			agg_ci.free()
+			agg_ik.free()
+		}
+	}
+
+	for ci_idx, ks in i64_cases {
+		mut bb := alloc_slot[columnar.BatchBuilder]()!
+		unsafe {
+			*bb = columnar.new_batch_builder(sch_i64, columnar.BatchConfig{
+				max_rows:         ks.len + 2
+				max_string_bytes: 256
+				nan_policy:       .allow_nan
+			})!
+		}
+		for i, kv in ks {
+			bb.append_i64(0, kv)!
+			bb.append_i64(1, if i % 2 == 0 { max_i64 / 4 } else { -max_i64 / 8 })!
+			if i % 3 == 0 {
+				bb.append_string(2, 'zeta')!
+			} else {
+				bb.append_string(2, 'alpha')!
+			}
+		}
+		// Add 2 NULL-key rows to verify NULL slot parity.
+		bb.append_null(0)!
+		bb.append_i64(1, 100)!
+		bb.append_string(2, 'mid')!
+		bb.append_null(0)!
+		bb.append_i64(1, 200)!
+		bb.append_string(2, 'top')!
+		mut batch := bb.finish()!
+		bb.destroy()
+		free_slot(bb)
+		mut inputs := []columnar.Batch{cap: 1}
+		inputs << batch
+		defer {
+			for ii in 0 .. inputs.len {
+				inputs[ii].destroy()
+			}
+			if inputs.cap > 0 {
+				unsafe { (&array(&inputs)).free() }
+			}
+		}
+
+		// Execute via exec_hash_aggregate (selects Direct-Addressed on dense cases, HashMap on sparse case 2).
+		mut direct_b, _ := exec_hash_aggregate(mut ctx, inputs, sch_i64, gkeys, aggs,
+			out_s64, sem, ecfg)!
+		// Oracle: execute directly via exec_hash_map_aggregate.
+		mut bgt := alloc_slot[resources.Budget]()!
+		unsafe {
+			*bgt = resources.new_budget(resources.BudgetOptions{
+				limits:            resources.Limits{
+					soft: resources.finite_limit(ecfg.memory_budget_bytes)
+					hard: resources.finite_limit(ecfg.memory_budget_bytes)
+				}
+				max_active_leases: 64
+			})!
+		}
+		mut lease := alloc_slot[resources.Lease]()!
+		mut hash_b, _ := exec_hash_map_aggregate(mut ctx, inputs, u64(batch.row_count()),
+			gkeys, key_idx, key_k64, aggs, agg_ci, agg_ik, out_s64, sem, ecfg, mut bgt,
+			mut lease)!
+		lease.close()
+		bgt.destroy()
+		free_slot(lease)
+		free_slot(bgt)
+
+		mut r_dir := concat_batches_with_schema(direct_b, out_s64, .allow_nan)!
+		mut r_hsh := concat_batches_with_schema(hash_b, out_s64, .allow_nan)!
+		qe_assert_same_row_multiset(&r_dir, &r_hsh)!
+		// Also verify exact first-encounter row ordering matches!
+		for r := 0; r < r_dir.row_count(); r++ {
+			k1, ok1 := r_dir.column[i64]('k')!.at(r)!
+			k2, ok2 := r_hsh.column[i64]('k')!.at(r)!
+			assert ok1 == ok2 && (!ok1 || k1 == k2)
+		}
+		_ = ci_idx
+		r_dir.destroy()
+		r_hsh.destroy()
+		free_batch_slice(mut direct_b)
+		free_batch_slice(mut hash_b)
+	}
+
+	// Verify dense i32 + dense u64 near max_u64 + tight budget fallback.
+	f_u64 := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .u64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'v', kind: .u64_t, requirement: .optional },
+	]
+	defer {
+		unsafe { f_u64.free() }
+	}
+	mut sch_u64 := schema.new_schema('ac53_u64', schema.SchemaVersion{ major: 1 }, f_u64,
+		schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 })!
+	defer {
+		sch_u64.destroy()
+	}
+	mut bbu := columnar.new_batch_builder(&sch_u64, columnar.BatchConfig{
+		max_rows:   6
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bbu.destroy()
+	}
+	bbu.append_u64(0, max_u64 - 3)!
+	bbu.append_u64(1, 10)!
+	bbu.append_u64(0, max_u64)!
+	bbu.append_u64(1, 20)!
+	bbu.append_u64(0, max_u64 - 3)!
+	bbu.append_u64(1, 30)!
+	bbu.append_null(0)!
+	bbu.append_u64(1, 5)!
+	mut bu := bbu.finish()!
+	defer {
+		bu.destroy()
+	}
+	mut pu := scan_batch(&bu, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		pu.destroy()
+	}
+	uaggs := [AggSpec{ kind: .sum, input_col: 'v', output_name: 'sv' }]
+	defer {
+		unsafe { uaggs.free() }
+	}
+	pu.group_by(gkeys, uaggs)!
+	mut ru := pu.collect(mut ctx, ecfg)!
+	defer {
+		ru.destroy()
+	}
+	assert ru.row_count() == 3
+}
+
+fn test_ac54_bloom_join_all_6_kinds_multiset_oracle() ! {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	sem := PlanSemantics{
+		nan_policy:      .ieee_754
+		overflow_policy: .checked_error
+	}
+	ecfg := ExecConfig{
+		batch_size:          64
+		memory_budget_bytes: 32 << 20
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 19, k1: 31 }
+	}
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'tag', kind: .string_t, requirement: .optional },
+		schema.FieldSpec{ id: 3, name: 'payload', kind: .i64_t, requirement: .required },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := schema.new_schema('ac54_j', schema.SchemaVersion{ major: 1 }, fields,
+		schema.SchemaLimits{ max_fields: 8, max_name_bytes: 32 })!
+	defer {
+		s.destroy()
+	}
+
+	// Build right (160 rows, >= 64 to activate Bloom) with duplicates and NULLs,
+	// and left (2400 rows, > 2048 to exercise adaptive selectivity sampling on both low and high match rates!).
+	r_n := 160
+	l_n := 2400
+	mut bbr := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:         r_n
+		max_string_bytes: 2048
+		nan_policy:       .allow_nan
+	})!
+	defer {
+		bbr.destroy()
+	}
+	for i := 0; i < r_n; i++ {
+		if i % 20 == 0 {
+			bbr.append_null(0)!
+		} else {
+			bbr.append_i64(0, i64(i % 50) * 2)!
+		}
+		bbr.append_string(1, if i % 3 == 0 { 'x' } else { 'y' })!
+		bbr.append_i64(2, i64(1000 + i))!
+	}
+	mut rb := bbr.finish()!
+	defer {
+		rb.destroy()
+	}
+
+	kinds := [JoinKind.inner, .left_outer, .right_outer, .full_outer, .left_semi, .left_anti]
+	npols := [NullMatchPolicy.sql_null_ne_null, .null_equals_null]
+	single_on := ['k']
+	multi_on := ['k', 'tag']
+	defer {
+		unsafe {
+			kinds.free()
+			npols.free()
+			(&array(&single_on)).free()
+			(&array(&multi_on)).free()
+		}
+	}
+
+	// Test BOTH low match rate (5%, Bloom stays active) and high match rate (85%, Bloom auto-disables after 2048).
+	for ri := 0; ri < 2; ri++ {
+		rate := if ri == 0 { 5 } else { 85 }
+		mut rng := u64(0x9988776655443322) ^ u64(rate)
+		mut bbl := columnar.new_batch_builder(&s, columnar.BatchConfig{
+			max_rows:         l_n
+			max_string_bytes: u64(l_n) * 8
+			nan_policy:       .allow_nan
+		})!
+		for i := 0; i < l_n; i++ {
+			rv := qe_xorshift64(mut &rng)
+			if i % 37 == 0 {
+				bbl.append_null(0)!
+			} else if int(rv % 100) < rate {
+				bbl.append_i64(0, i64((rv >> 8) % 50) * 2)!
+			} else {
+				bbl.append_i64(0, i64((rv >> 8) % 500) * 2 + 1)!
+			}
+			bbl.append_string(1, if i % 3 == 0 { 'x' } else { 'y' })!
+			bbl.append_i64(2, i64(i))!
+		}
+		mut lb := bbl.finish()!
+		bbl.destroy()
+
+		for oi := 0; oi < 2; oi++ {
+			on_cols := if oi == 0 { single_on } else { multi_on }
+			for jk in kinds {
+				for np in npols {
+					jcfg := JoinConfig{
+						kind:         jk
+						on_left:      on_cols
+						on_right:     on_cols
+						null_match:   np
+						left_prefix:  'l_'
+						right_prefix: 'r_'
+					}
+					mut out_s := derive_join_output_schema(&s, &s, jcfg)!
+					mut b_on, _ := join_single_partition_opts(mut ctx, &lb, &rb, jcfg,
+						&out_s, sem, ecfg, true)!
+					mut b_off, _ := join_single_partition_opts(mut ctx, &lb, &rb, jcfg,
+						&out_s, sem, ecfg, false)!
+					mut c_on := concat_batches_with_schema(b_on, &out_s, .allow_nan)!
+					mut c_off := concat_batches_with_schema(b_off, &out_s, .allow_nan)!
+					qe_assert_same_row_multiset(&c_on, &c_off)!
+					c_on.destroy()
+					c_off.destroy()
+					free_batch_slice(mut b_on)
+					free_batch_slice(mut b_off)
+					out_s.destroy()
+				}
+			}
+		}
+		lb.destroy()
+	}
+}
+
+fn test_ac55_adaptive_radix_spill_join_skew_and_multiset_oracle() ! {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	sem := PlanSemantics{
+		nan_policy:      .ieee_754
+		overflow_policy: .checked_error
+	}
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'v', kind: .i64_t, requirement: .required },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := schema.new_schema('ac55_j', schema.SchemaVersion{ major: 1 }, fields,
+		schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 })!
+	defer {
+		s.destroy()
+	}
+	tmp_base := os.temp_dir()
+	spill_dir := '${tmp_base}${os.path_separator}qtest_ac55_${os.getpid()}'
+	defer {
+		os.rmdir(spill_dir) or { errors.destroy_error(err) }
+		unsafe { spill_dir.free() }
+		if tmp_base.len > 0 {
+			unsafe { tmp_base.free() }
+		}
+	}
+	spill_ensure_dir(spill_dir)!
+
+	// Skewed Zipf-like workload with hot key, tail keys, duplicates, and NULLs.
+	mut bbl := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:   220
+		nan_policy: .allow_nan
+	})!
+	mut bbr := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:   180
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bbl.destroy()
+		bbr.destroy()
+	}
+	for i := 0; i < 220; i++ {
+		if i % 19 == 0 {
+			bbl.append_null(0)!
+		} else if i < 40 {
+			bbl.append_i64(0, 7)! // hot key
+		} else {
+			bbl.append_i64(0, i64(i % 65))!
+		}
+		bbl.append_i64(1, i64(i))!
+	}
+	for i := 0; i < 180; i++ {
+		if i % 17 == 0 {
+			bbr.append_null(0)!
+		} else if i < 25 {
+			bbr.append_i64(0, 7)! // hot key
+		} else {
+			bbr.append_i64(0, i64((i * 3) % 70))!
+		}
+		bbr.append_i64(1, i64(1000 + i))!
+	}
+	mut lb := bbl.finish()!
+	mut rb := bbr.finish()!
+	defer {
+		lb.destroy()
+		rb.destroy()
+	}
+
+	on_cols := ['k']
+	kinds := [JoinKind.inner, .left_outer, .right_outer, .full_outer, .left_semi, .left_anti]
+	npols := [NullMatchPolicy.sql_null_ne_null, .null_equals_null]
+	defer {
+		unsafe {
+			(&array(&on_cols)).free()
+			kinds.free()
+			npols.free()
+		}
+	}
+	for jk in kinds {
+		for np in npols {
+			jcfg := JoinConfig{
+				kind:         jk
+				on_left:      on_cols
+				on_right:     on_cols
+				null_match:   np
+				left_prefix:  'l_'
+				right_prefix: 'r_'
+			}
+			// Reference in-memory result.
+			mut ref_res := hash_join_batches(mut ctx, &lb, &rb, jcfg, sem, ExecConfig{
+				batch_size:          64
+				memory_budget_bytes: 16 << 20
+				spill_policy:        .forbid_spill
+				hash_seed:           hash.HashSeed{ k0: 5, k1: 11 }
+			})!
+			// Spilled adaptive radix result under tight 2048B budget (forces multi-pass & probe chunking).
+			mut sp_res := hash_join_batches(mut ctx, &lb, &rb, jcfg, sem, ExecConfig{
+				batch_size:          32
+				memory_budget_bytes: 2048
+				spill_policy:        .spill_to_dir
+				spill_dir:           spill_dir
+				max_spill_bytes:     8 << 20
+				hash_seed:           hash.HashSeed{ k0: 5, k1: 11 }
+			})!
+			qe_assert_same_row_multiset(&sp_res, &ref_res)!
+			ref_res.destroy()
+			sp_res.destroy()
+			rem_f := os.ls(spill_dir)!
+			assert rem_f.len == 0
+			unsafe { (&array(&rem_f)).free() }
+		}
+	}
+
+	// Un-splittable single heavy-hitter key whose build side alone exceeds budget -> fails closed without infinite recursion + 0 leftovers!
+	mut bbh := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:   200
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bbh.destroy()
+	}
+	for i := 0; i < 200; i++ {
+		bbh.append_i64(0, 42)! // 100% identical key
+		bbh.append_i64(1, i64(i))!
+	}
+	mut hb := bbh.finish()!
+	defer {
+		hb.destroy()
+	}
+	jcfg_hh := JoinConfig{
+		kind:         .inner
+		on_left:      on_cols
+		on_right:     on_cols
+		null_match:   .sql_null_ne_null
+		left_prefix:  'l_'
+		right_prefix: 'r_'
+	}
+	if mut bad_hh := hash_join_batches(mut ctx, &hb, &hb, jcfg_hh, sem, ExecConfig{
+		batch_size:          16
+		memory_budget_bytes: 1024
+		spill_policy:        .spill_to_dir
+		spill_dir:           spill_dir
+		max_spill_bytes:     4 << 20
+		hash_seed:           hash.HashSeed{ k0: 5, k1: 11 }
+	})
+	{
+		bad_hh.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_memory_budget_exceeded
+		errors.destroy_error(err)
+	}
+	rem_hh := os.ls(spill_dir)!
+	assert rem_hh.len == 0
+	unsafe { (&array(&rem_hh)).free() }
+}
+
+fn test_rev_adv_regressions_w9() ! {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	sem := PlanSemantics{
+		nan_policy:      .ieee_754
+		overflow_policy: .checked_error
+	}
+
+	// 1) Rev Major #1 + Adv B2: mid-stream cancel on open spilled BatchCursor unlinks files immediately
+	// BEFORE close() and makes subsequent next() return sticky err_closed (72017) instead of fake EOS.
+	tmp_base := os.temp_dir()
+	spill_dir := '${tmp_base}${os.path_separator}qtest_w9_revadv_${os.getpid()}'
+	defer {
+		os.rmdir(spill_dir) or { errors.destroy_error(err) }
+		unsafe { spill_dir.free() }
+		if tmp_base.len > 0 {
+			unsafe { tmp_base.free() }
+		}
+	}
+	spill_ensure_dir(spill_dir)!
+
+	sf := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 2, name: 's', kind: .string_t, requirement: .required },
+	]
+	defer {
+		unsafe { sf.free() }
+	}
+	mut sch_sw := alloc_slot[schema.Schema]()!
+	unsafe {
+		*sch_sw = schema.new_schema('sw', schema.SchemaVersion{ major: 1 }, sf, schema.SchemaLimits{
+			max_fields:     4
+			max_name_bytes: 16
+		})!
+	}
+	defer {
+		sch_sw.destroy()
+		free_slot(sch_sw)
+	}
+	mut bb_sw := alloc_slot[columnar.BatchBuilder]()!
+	unsafe {
+		*bb_sw = columnar.new_batch_builder(sch_sw, columnar.BatchConfig{
+			max_rows:         800
+			max_string_bytes: 200_000
+			nan_policy:       .allow_nan
+		})!
+	}
+	// Rev Major #2: 400 narrow 1-byte rows followed by 400 wide 240-byte rows under 64 KiB budget!
+	wide_str := 'w'.repeat(240)
+	defer {
+		unsafe { wide_str.free() }
+	}
+	for i := 0; i < 400; i++ {
+		bb_sw.append_i64(0, i64(800 - i))!
+		bb_sw.append_string(1, 'x')!
+	}
+	for i := 0; i < 400; i++ {
+		bb_sw.append_i64(0, i64(400 - i))!
+		bb_sw.append_string(1, wide_str)!
+	}
+	mut b_sw := alloc_slot[columnar.Batch]()!
+	unsafe {
+		*b_sw = bb_sw.finish()!
+	}
+	bb_sw.destroy()
+	free_slot(bb_sw)
+	defer {
+		b_sw.destroy()
+		free_slot(b_sw)
+	}
+	skeys := [SortKey{ column: 'k', direction: .asc, nulls: .nulls_last }]
+	defer {
+		unsafe { skeys.free() }
+	}
+	mut p_sw := scan_batch(b_sw, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		p_sw.destroy()
+	}
+	p_sw.sort(skeys)!
+	mut cur_sw := alloc_slot[BatchCursor]()!
+	unsafe {
+		*cur_sw = p_sw.execute(mut ctx, ExecConfig{
+			batch_size:          128
+			memory_budget_bytes: 65536
+			spill_policy:        .spill_to_dir
+			spill_dir:           spill_dir
+			max_spill_bytes:     8 << 20
+			hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+		})!
+	}
+	defer {
+		cur_sw.destroy()
+		free_slot(cur_sw)
+	}
+	mut got_sw := 0
+	mut prev_k := min_i64
+	for {
+		mut mb, ok := cur_sw.next(mut ctx)!
+		if !ok {
+			break
+		}
+		kc := mb.column[i64]('k')!
+		for r := 0; r < mb.row_count(); r++ {
+			kv, _ := kc.at(r)!
+			assert kv >= prev_k
+			prev_k = kv
+		}
+		got_sw += mb.row_count()
+		mb.destroy()
+	}
+	assert got_sw == 800
+	assert cur_sw.stats().peak_memory_bytes <= 65536
+
+	// Mid-stream cancellation test on open spilled cursor:
+	mut cctx, mut csrc := bctx.with_cancel_bounded(mut ctx, 4, 4)!
+	defer {
+		csrc.close()
+		cctx.destroy()
+	}
+	mut cur_cancel := alloc_slot[BatchCursor]()!
+	unsafe {
+		*cur_cancel = p_sw.execute(mut cctx, ExecConfig{
+			batch_size:          64
+			memory_budget_bytes: 32768
+			spill_policy:        .spill_to_dir
+			spill_dir:           spill_dir
+			max_spill_bytes:     8 << 20
+			hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+		})!
+	}
+	defer {
+		cur_cancel.destroy()
+		free_slot(cur_cancel)
+	}
+	mut first_b, has_fb := cur_cancel.next(mut cctx)!
+	assert has_fb && first_b.row_count() > 0
+	first_b.destroy()
+	// Cancel AFTER first batch while spill files are still open on disk!
+	csrc.cancel()
+	if mut b_after, _ := cur_cancel.next(mut cctx) {
+		b_after.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	// Files MUST already be unlinked BEFORE close()!
+	rem_mid := os.ls(spill_dir)!
+	assert rem_mid.len == 0
+	unsafe { (&array(&rem_mid)).free() }
+	// Subsequent next() with a healthy ctx MUST fail with sticky err_closed (72017), NOT fake EOS!
+	if mut b_retry, _ := cur_cancel.next(mut ctx) {
+		b_retry.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+
+	// 2) Adv M1: Direct-addressed agg tight-budget fallback to HashMap succeeds on 880B budget!
+	af := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'v', kind: .i64_t, requirement: .optional },
+	]
+	defer {
+		unsafe { af.free() }
+	}
+	mut sch_a := schema.new_schema('agg_fb', schema.SchemaVersion{ major: 1 }, af, schema.SchemaLimits{
+		max_fields:     4
+		max_name_bytes: 16
+	})!
+	defer {
+		sch_a.destroy()
+	}
+	mut bba := columnar.new_batch_builder(&sch_a, columnar.BatchConfig{
+		max_rows:   2
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bba.destroy()
+	}
+	bba.append_i64(0, 0)!
+	bba.append_i64(1, 10)!
+	bba.append_i64(0, 49)!
+	bba.append_i64(1, 20)!
+	mut ba := bba.finish()!
+	defer {
+		ba.destroy()
+	}
+	mut pa := scan_batch(&ba, qe_default_plan_cfg(.ieee_754))!
+	defer {
+		pa.destroy()
+	}
+	ak := ['k']
+	aspecs := [
+		AggSpec{ kind: .count_all, output_name: 'c' },
+		AggSpec{ kind: .sum, input_col: 'v', output_name: 's' },
+		AggSpec{ kind: .avg, input_col: 'v', output_name: 'a' },
+	]
+	defer {
+		unsafe {
+			(&array(&ak)).free()
+			aspecs.free()
+		}
+	}
+	pa.group_by(ak, aspecs)!
+	mut ra := pa.collect(mut ctx, ExecConfig{
+		batch_size:          4
+		memory_budget_bytes: 880
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	defer {
+		ra.destroy()
+	}
+	assert ra.row_count() == 2
+
+	// 3) Adv M3: Borderline join budget (2120B) with 64 matching i64 rows succeeds under .forbid_spill via Bloom bypass retry!
+	jf := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .required },
+	]
+	defer {
+		unsafe { jf.free() }
+	}
+	mut sch_j := schema.new_schema('j64', schema.SchemaVersion{ major: 1 }, jf, schema.SchemaLimits{
+		max_fields:     4
+		max_name_bytes: 16
+	})!
+	defer {
+		sch_j.destroy()
+	}
+	mut bbj := columnar.new_batch_builder(&sch_j, columnar.BatchConfig{
+		max_rows:   64
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bbj.destroy()
+	}
+	for i := 0; i < 64; i++ {
+		bbj.append_i64(0, i64(i))!
+	}
+	mut bj := bbj.finish()!
+	defer {
+		bj.destroy()
+	}
+	jcfg := JoinConfig{
+		kind:         .inner
+		on_left:      ak
+		on_right:     ak
+		null_match:   .sql_null_ne_null
+		left_prefix:  'l_'
+		right_prefix: 'r_'
+	}
+	mut rj := hash_join_batches(mut ctx, &bj, &bj, jcfg, sem, ExecConfig{
+		batch_size:          64
+		memory_budget_bytes: 2120
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	defer {
+		rj.destroy()
+	}
+	assert rj.row_count() == 64
+
+	// 4) Adv M4: Distinct keys 0 & 29 colliding at depth 0 and depth 1 under seed (5, 11) MUST split at depth 2 and SUCCEED!
+	mut bbc_r := columnar.new_batch_builder(&sch_j, columnar.BatchConfig{
+		max_rows:   40
+		nan_policy: .allow_nan
+	})!
+	mut bbc_l := columnar.new_batch_builder(&sch_j, columnar.BatchConfig{
+		max_rows:   2
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bbc_r.destroy()
+		bbc_l.destroy()
+	}
+	for _ in 0 .. 20 {
+		bbc_r.append_i64(0, 0)!
+		bbc_r.append_i64(0, 29)!
+	}
+	bbc_l.append_i64(0, 0)!
+	bbc_l.append_i64(0, 29)!
+	mut bc_r := bbc_r.finish()!
+	mut bc_l := bbc_l.finish()!
+	defer {
+		bc_r.destroy()
+		bc_l.destroy()
+	}
+	mut rc_coll := hash_join_batches(mut ctx, &bc_l, &bc_r, jcfg, sem, ExecConfig{
+		batch_size:          16
+		memory_budget_bytes: 800
+		spill_policy:        .spill_memory_codec
+		max_spill_bytes:     4 << 20
+		hash_seed:           hash.HashSeed{ k0: 5, k1: 11 }
+	})!
+	defer {
+		rc_coll.destroy()
+	}
+	assert rc_coll.row_count() == 40
+
+	// 5) Adv M6: .left_semi with .reject_nan and non-key right-side NaN has identical behavior in-memory vs spilled!
+	nan_f := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 2, name: 'p', kind: .f64_t, requirement: .optional },
+	]
+	defer {
+		unsafe { nan_f.free() }
+	}
+	mut sch_nan := schema.new_schema('jnan', schema.SchemaVersion{ major: 1 }, nan_f,
+		schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 })!
+	defer {
+		sch_nan.destroy()
+	}
+	mut bbn_l := columnar.new_batch_builder(&sch_nan, columnar.BatchConfig{
+		max_rows:   8
+		nan_policy: .allow_nan
+	})!
+	mut bbn_r := columnar.new_batch_builder(&sch_nan, columnar.BatchConfig{
+		max_rows:   8
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bbn_l.destroy()
+		bbn_r.destroy()
+	}
+	for i := 0; i < 8; i++ {
+		bbn_l.append_i64(0, i64(i))!
+		bbn_l.append_f64(1, f64(i))!
+		bbn_r.append_i64(0, i64(i))!
+		bbn_r.append_f64(1, if i == 3 { math.nan() } else { f64(i) })!
+	}
+	mut bn_l := bbn_l.finish()!
+	mut bn_r := bbn_r.finish()!
+	defer {
+		bn_l.destroy()
+		bn_r.destroy()
+	}
+	semi_cfg := JoinConfig{
+		kind:         .left_semi
+		on_left:      ak
+		on_right:     ak
+		null_match:   .sql_null_ne_null
+		left_prefix:  'l_'
+		right_prefix: 'r_'
+	}
+	rej_sem := PlanSemantics{
+		nan_policy:      .reject_nan
+		overflow_policy: .checked_error
+	}
+	mut r_semi_in := hash_join_batches(mut ctx, &bn_l, &bn_r, semi_cfg, rej_sem, ExecConfig{
+		batch_size:          8
+		memory_budget_bytes: 1 << 20
+		spill_policy:        .forbid_spill
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	mut r_semi_sp := hash_join_batches(mut ctx, &bn_l, &bn_r, semi_cfg, rej_sem, ExecConfig{
+		batch_size:          8
+		memory_budget_bytes: 180
+		spill_policy:        .spill_memory_codec
+		max_spill_bytes:     1 << 20
+		hash_seed:           hash.HashSeed{ k0: 1, k1: 2 }
+	})!
+	defer {
+		r_semi_in.destroy()
+		r_semi_sp.destroy()
+	}
+	assert r_semi_in.row_count() == 8 && r_semi_sp.row_count() == 8
+}

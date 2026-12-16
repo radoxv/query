@@ -83,11 +83,227 @@ fn derive_join_output_schema(ls &schema.Schema, rs &schema.Schema, cfg JoinConfi
 	return derive_sequential_schema(ls.name(), specs)
 }
 
-fn encode_join_key_into(batch &columnar.Batch, key_indices []int, key_kinds []schema.FieldKind, row int, sem PlanSemantics, null_match NullMatchPolicy, mut key_buf []u8, mut out_matchable &bool) ! {
-	m := encode_join_key_row(batch, key_indices, key_kinds, row, sem, null_match, mut key_buf)!
+fn encode_join_key_views_row(key_views []AggColView, row int, sem PlanSemantics, null_match NullMatchPolicy, mut key_buf []u8) !bool {
+	key_buf.clear()
+	mut matchable := true
+	for ki in 0 .. key_views.len {
+		kv := &key_views[ki]
+		match kv.kind {
+			.bool_t {
+				v, valid := kv.col_bool.at(row)!
+				ensure_u8_buf_cap(mut key_buf, 2)
+				if !valid {
+					if null_match == .sql_null_ne_null {
+						matchable = false
+					}
+					key_buf << u8(0)
+				} else {
+					key_buf << u8(1)
+					key_buf << if v { u8(1) } else { u8(0) }
+				}
+			}
+			.i32_t {
+				v, valid := kv.col_i32.at(row)!
+				ensure_u8_buf_cap(mut key_buf, 5)
+				if !valid {
+					if null_match == .sql_null_ne_null {
+						matchable = false
+					}
+					key_buf << u8(0)
+				} else {
+					key_buf << u8(1)
+					buf_push_u32_le(mut key_buf, u32(v))
+				}
+			}
+			.i64_t {
+				v, valid := kv.col_i64.at(row)!
+				ensure_u8_buf_cap(mut key_buf, 9)
+				if !valid {
+					if null_match == .sql_null_ne_null {
+						matchable = false
+					}
+					key_buf << u8(0)
+				} else {
+					key_buf << u8(1)
+					buf_push_u64_le(mut key_buf, u64(v))
+				}
+			}
+			.u64_t {
+				v, valid := kv.col_u64.at(row)!
+				ensure_u8_buf_cap(mut key_buf, 9)
+				if !valid {
+					if null_match == .sql_null_ne_null {
+						matchable = false
+					}
+					key_buf << u8(0)
+				} else {
+					key_buf << u8(1)
+					buf_push_u64_le(mut key_buf, v)
+				}
+			}
+			.f32_t {
+				v, valid := kv.col_f32.at(row)!
+				ensure_u8_buf_cap(mut key_buf, 9)
+				if !valid {
+					if null_match == .sql_null_ne_null {
+						matchable = false
+					}
+					key_buf << u8(0)
+				} else {
+					if sem.nan_policy == .reject_nan && !is_finite_f32(v) {
+						return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f32 join key')
+					}
+					if sem.nan_policy == .ieee_754 && is_nan_f32(v) {
+						matchable = false
+					}
+					key_buf << u8(1)
+					buf_push_u64_le(mut key_buf, canon_f64_bits(f64(v)))
+				}
+			}
+			.f64_t {
+				v, valid := kv.col_f64.at(row)!
+				ensure_u8_buf_cap(mut key_buf, 9)
+				if !valid {
+					if null_match == .sql_null_ne_null {
+						matchable = false
+					}
+					key_buf << u8(0)
+				} else {
+					if sem.nan_policy == .reject_nan && !is_finite_f64(v) {
+						return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f64 join key')
+					}
+					if sem.nan_policy == .ieee_754 && is_nan_f64(v) {
+						matchable = false
+					}
+					key_buf << u8(1)
+					buf_push_u64_le(mut key_buf, canon_f64_bits(v))
+				}
+			}
+			.string_t {
+				ts, valid := kv.col_str.at(row)!
+				if !valid {
+					ensure_u8_buf_cap(mut key_buf, 1)
+					if null_match == .sql_null_ne_null {
+						matchable = false
+					}
+					key_buf << u8(0)
+				} else {
+					ensure_u8_buf_cap(mut key_buf, 5 + ts.len())
+					key_buf << u8(1)
+					buf_push_u32_le(mut key_buf, u32(ts.len()))
+					for bi in 0 .. ts.len() {
+						key_buf << ts.byte_at(bi)!
+					}
+				}
+			}
+			else {
+				return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported join key type')
+			}
+		}
+	}
+	return matchable
+}
+
+fn encode_join_key_views_into(key_views []AggColView, row int, sem PlanSemantics, null_match NullMatchPolicy, mut key_buf []u8, mut out_matchable &bool) ! {
+	m := encode_join_key_views_row(key_views, row, sem, null_match, mut key_buf)!
 	unsafe {
 		*out_matchable = m
 	}
+}
+
+fn resolve_batch_out_views(src &columnar.Batch, col_kinds []schema.FieldKind) ![]TopNOutColView {
+	mut views := []TopNOutColView{cap: col_kinds.len}
+	mut ok := false
+	defer {
+		if !ok && views.cap > 0 {
+			unsafe { views.free() }
+		}
+	}
+	for ci in 0 .. col_kinds.len {
+		views << resolve_topn_out_col_view(src, ci, col_kinds[ci])!
+	}
+	ok = true
+	return views
+}
+
+fn copy_row_views_into_builder(views []TopNOutColView, src_row int, mut bb columnar.BatchBuilder, dst_col_offset int) ! {
+	for ci in 0 .. views.len {
+		dst_ci := dst_col_offset + ci
+		if src_row < 0 {
+			bb.append_null(dst_ci)!
+			continue
+		}
+		append_topn_out_cell(&views[ci], src_row, dst_ci, mut bb)!
+	}
+}
+
+// JoinBloomFilter is a cache-friendly 64-bit register-blocked Bloom filter (k=3 bits per 64-bit
+// word, capped at 2^19 words) built over the 64-bit SipHash-2-4 key hashes computed during build.
+struct JoinBloomFilter {
+mut:
+	words []u64
+	mask  u64
+	valid bool
+}
+
+fn join_bloom_word_count(expected_keys int) int {
+	if expected_keys <= 0 {
+		return 0
+	}
+	// ~10-16 bits/key (expected_keys / 6 u64 words) -> compact cache footprint with 1 u64 load per probe.
+	need := expected_keys / 6
+	mut w := 8
+	for w < need && w < (1 << 19) {
+		w <<= 1
+	}
+	return w
+}
+
+fn new_join_bloom_filter(num_words int) JoinBloomFilter {
+	if num_words <= 0 {
+		return JoinBloomFilter{}
+	}
+	return JoinBloomFilter{
+		words: []u64{len: num_words, cap: num_words}
+		mask:  u64(num_words - 1)
+		valid: true
+	}
+}
+
+fn join_bloom_word_idx(h u64, mask u64) int {
+	// Derive word index from upper mixed bits so low bits fixed by radix partitioning
+	// do not collapse Bloom buckets inside depth-0 spilled partitions.
+	return int(((h >> 24) ^ (h >> 43)) & mask)
+}
+
+fn join_bloom_bit_mask(h u64) u64 {
+	h2 := (h * u64(0x9e3779b97f4a7c15)) ^ (h >> 29)
+	b0 := (h2 >> 46) & u64(63)
+	b1 := (h2 >> 52) & u64(63)
+	b2 := (h2 >> 58) & u64(63)
+	return (u64(1) << b0) | (u64(1) << b1) | (u64(1) << b2)
+}
+
+fn (mut bf JoinBloomFilter) add(h u64) {
+	if !bf.valid {
+		return
+	}
+	bf.words[join_bloom_word_idx(h, bf.mask)] |= join_bloom_bit_mask(h)
+}
+
+fn (bf &JoinBloomFilter) might_contain(h u64) bool {
+	if !bf.valid {
+		return true
+	}
+	m := join_bloom_bit_mask(h)
+	return (bf.words[join_bloom_word_idx(h, bf.mask)] & m) == m
+}
+
+fn (mut bf JoinBloomFilter) destroy() {
+	if bf.words.cap > 0 {
+		unsafe { bf.words.free() }
+	}
+	bf = JoinBloomFilter{}
 }
 
 fn find_schema_col_index(s &schema.Schema, name string) !(int, schema.FieldKind) {
@@ -142,278 +358,14 @@ fn append_batch_owned(mut dst []columnar.Batch, b columnar.Batch) {
 	dst << b
 }
 
-fn encode_join_key_row(batch &columnar.Batch, key_indices []int, key_kinds []schema.FieldKind, row int, sem PlanSemantics, null_match NullMatchPolicy, mut key_buf []u8) !bool {
-	key_buf.clear()
-	mut matchable := true
-	for ki in 0 .. key_indices.len {
-		col_idx := key_indices[ki]
-		kind := key_kinds[ki]
-		match kind {
-			.bool_t {
-				v, valid := batch.bool_column_at(col_idx)!.at(row)!
-				ensure_u8_buf_cap(mut key_buf, 2)
-				if !valid {
-					if null_match == .sql_null_ne_null {
-						matchable = false
-					}
-					key_buf << u8(0)
-				} else {
-					key_buf << u8(1)
-					key_buf << if v { u8(1) } else { u8(0) }
-				}
-			}
-			.i32_t {
-				v, valid := batch.column_at[i32](col_idx)!.at(row)!
-				ensure_u8_buf_cap(mut key_buf, 5)
-				if !valid {
-					if null_match == .sql_null_ne_null {
-						matchable = false
-					}
-					key_buf << u8(0)
-				} else {
-					key_buf << u8(1)
-					buf_push_u32_le(mut key_buf, u32(v))
-				}
-			}
-			.i64_t {
-				v, valid := batch.column_at[i64](col_idx)!.at(row)!
-				ensure_u8_buf_cap(mut key_buf, 9)
-				if !valid {
-					if null_match == .sql_null_ne_null {
-						matchable = false
-					}
-					key_buf << u8(0)
-				} else {
-					key_buf << u8(1)
-					buf_push_u64_le(mut key_buf, u64(v))
-				}
-			}
-			.u64_t {
-				v, valid := batch.column_at[u64](col_idx)!.at(row)!
-				ensure_u8_buf_cap(mut key_buf, 9)
-				if !valid {
-					if null_match == .sql_null_ne_null {
-						matchable = false
-					}
-					key_buf << u8(0)
-				} else {
-					key_buf << u8(1)
-					buf_push_u64_le(mut key_buf, v)
-				}
-			}
-			.f32_t {
-				v, valid := batch.column_at[f32](col_idx)!.at(row)!
-				ensure_u8_buf_cap(mut key_buf, 9)
-				if !valid {
-					if null_match == .sql_null_ne_null {
-						matchable = false
-					}
-					key_buf << u8(0)
-				} else {
-					if sem.nan_policy == .reject_nan && !is_finite_f32(v) {
-						return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f32 join key')
-					}
-					if sem.nan_policy == .ieee_754 && is_nan_f32(v) {
-						matchable = false
-					}
-					key_buf << u8(1)
-					buf_push_u64_le(mut key_buf, canon_f64_bits(f64(v)))
-				}
-			}
-			.f64_t {
-				v, valid := batch.column_at[f64](col_idx)!.at(row)!
-				ensure_u8_buf_cap(mut key_buf, 9)
-				if !valid {
-					if null_match == .sql_null_ne_null {
-						matchable = false
-					}
-					key_buf << u8(0)
-				} else {
-					if sem.nan_policy == .reject_nan && !is_finite_f64(v) {
-						return errors.new_literal(err_non_finite, .invalid_input, 'non-finite f64 join key')
-					}
-					if sem.nan_policy == .ieee_754 && is_nan_f64(v) {
-						matchable = false
-					}
-					key_buf << u8(1)
-					buf_push_u64_le(mut key_buf, canon_f64_bits(v))
-				}
-			}
-			.string_t {
-				ts, valid := batch.string_column_at(col_idx)!.at(row)!
-				if !valid {
-					ensure_u8_buf_cap(mut key_buf, 1)
-					if null_match == .sql_null_ne_null {
-						matchable = false
-					}
-					key_buf << u8(0)
-				} else {
-					ensure_u8_buf_cap(mut key_buf, 5 + ts.len())
-					key_buf << u8(1)
-					buf_push_u32_le(mut key_buf, u32(ts.len()))
-					for bi in 0 .. ts.len() {
-						key_buf << ts.byte_at(bi)!
-					}
-				}
-			}
-			else {
-				return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported join key type')
-			}
-		}
-	}
-	return matchable
-}
-
-fn copy_string_col_row(src &columnar.Batch, ci int, src_row int, mut bb columnar.BatchBuilder, dst_ci int) ! {
-	ts, valid := src.string_column_at(ci)!.at(src_row)!
-	if !valid {
-		bb.append_null(dst_ci)!
-		return
-	}
-	s := ts.clone_string()!
-	defer {
-		if s.len > 0 {
-			unsafe { s.free() }
-		}
-	}
-	bb.append_string(dst_ci, s)!
-}
-
-fn copy_row_cols_into_builder(src &columnar.Batch, src_row int, mut bb columnar.BatchBuilder, dst_col_offset int, col_kinds []schema.FieldKind) ! {
-	for ci in 0 .. col_kinds.len {
-		dst_ci := dst_col_offset + ci
-		if src_row < 0 {
-			bb.append_null(dst_ci)!
-			continue
-		}
-		match col_kinds[ci] {
-			.bool_t {
-				v, valid := src.bool_column_at(ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_bool(dst_ci, v)!
-				}
-			}
-			.i8_t {
-				v, valid := src.column_at[i8](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_i8(dst_ci, v)!
-				}
-			}
-			.i16_t {
-				v, valid := src.column_at[i16](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_i16(dst_ci, v)!
-				}
-			}
-			.i32_t {
-				v, valid := src.column_at[i32](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_i32(dst_ci, v)!
-				}
-			}
-			.i64_t {
-				v, valid := src.column_at[i64](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_i64(dst_ci, v)!
-				}
-			}
-			.u8_t {
-				v, valid := src.column_at[u8](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_u8(dst_ci, v)!
-				}
-			}
-			.u16_t {
-				v, valid := src.column_at[u16](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_u16(dst_ci, v)!
-				}
-			}
-			.u32_t {
-				v, valid := src.column_at[u32](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_u32(dst_ci, v)!
-				}
-			}
-			.u64_t {
-				v, valid := src.column_at[u64](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_u64(dst_ci, v)!
-				}
-			}
-			.f32_t {
-				v, valid := src.column_at[f32](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_f32(dst_ci, v)!
-				}
-			}
-			.f64_t {
-				v, valid := src.column_at[f64](ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					bb.append_f64(dst_ci, v)!
-				}
-			}
-			.string_t {
-				copy_string_col_row(src, ci, src_row, mut bb, dst_ci)!
-			}
-			.bytes_t {
-				bv, valid := src.bytes_column_at(ci)!.at(src_row)!
-				if !valid {
-					bb.append_null(dst_ci)!
-				} else {
-					mut tmp := []u8{len: bv.len(), cap: bv.len()}
-					for bi in 0 .. bv.len() {
-						tmp[bi] = bv.at(bi) or {
-							if tmp.cap > 0 {
-								unsafe { tmp.free() }
-							}
-							return err
-						}
-					}
-					bb.append_bytes(dst_ci, tmp) or {
-						if tmp.cap > 0 {
-							unsafe { tmp.free() }
-						}
-						return err
-					}
-					if tmp.cap > 0 {
-						unsafe { tmp.free() }
-					}
-				}
-			}
-			else {
-				return errors.new_literal(err_unsupported, .unsupported, 'unsupported column kind in join')
-			}
-		}
-	}
-}
-
 fn concat_batches_with_schema(batches []columnar.Batch, s &schema.Schema, nan_pol columnar.NaNPolicy) !columnar.Batch {
 	mut total_rows := 0
 	for b in batches {
-		total_rows += b.row_count()
+		rc := b.row_count()
+		if total_rows > max_int - rc {
+			return errors.new_literal(err_overflow, .invalid_input, 'concatenated row count overflow')
+		}
+		total_rows += rc
 	}
 	cols := s.field_count()
 	mut col_kinds := []schema.FieldKind{cap: cols}
@@ -472,12 +424,26 @@ fn concat_batches_with_schema(batches []columnar.Batch, s &schema.Schema, nan_po
 	}
 	for bi in 0 .. batches.len {
 		rc := batches[bi].row_count()
+		if rc == 0 {
+			continue
+		}
+		mut views := resolve_batch_out_views(&batches[bi], col_kinds) or {
+			bb.destroy()
+			free_slot(bb)
+			return err
+		}
 		for r in 0 .. rc {
-			copy_row_cols_into_builder(&batches[bi], r, mut bb, 0, col_kinds) or {
+			copy_row_views_into_builder(views, r, mut bb, 0) or {
+				if views.cap > 0 {
+					unsafe { views.free() }
+				}
 				bb.destroy()
 				free_slot(bb)
 				return err
 			}
+		}
+		if views.cap > 0 {
+			unsafe { views.free() }
 		}
 	}
 	res := bb.finish() or {
@@ -495,11 +461,10 @@ struct JoinPair {
 	right_row i32
 }
 
-fn sum_var_bytes_for_rows(src &columnar.Batch, col_kinds []schema.FieldKind, pairs []JoinPair, offset int, take int, use_left bool) !u64 {
+fn sum_var_bytes_for_views(views []TopNOutColView, pairs []JoinPair, offset int, take int, use_left bool) !u64 {
 	mut total := u64(0)
-	for ci in 0 .. col_kinds.len {
-		if col_kinds[ci] == .string_t {
-			sv := src.string_column_at(ci)!
+	for ci in 0 .. views.len {
+		if views[ci].kind == .string_t {
 			for i in 0 .. take {
 				row := int(if use_left {
 					pairs[offset + i].left_row
@@ -507,14 +472,13 @@ fn sum_var_bytes_for_rows(src &columnar.Batch, col_kinds []schema.FieldKind, pai
 					pairs[offset + i].right_row
 				})
 				if row >= 0 {
-					ts, valid := sv.at(row)!
+					ts, valid := views[ci].col_str.at(row)!
 					if valid {
 						total += u64(ts.len())
 					}
 				}
 			}
-		} else if col_kinds[ci] == .bytes_t {
-			bv := src.bytes_column_at(ci)!
+		} else if views[ci].kind == .bytes_t {
 			for i in 0 .. take {
 				row := int(if use_left {
 					pairs[offset + i].left_row
@@ -522,7 +486,7 @@ fn sum_var_bytes_for_rows(src &columnar.Batch, col_kinds []schema.FieldKind, pai
 					pairs[offset + i].right_row
 				})
 				if row >= 0 {
-					v, valid := bv.at(row)!
+					v, valid := views[ci].col_bytes.at(row)!
 					if valid {
 						total += u64(v.len())
 					}
@@ -533,10 +497,10 @@ fn sum_var_bytes_for_rows(src &columnar.Batch, col_kinds []schema.FieldKind, pai
 	return total
 }
 
-fn build_join_output_batch(left &columnar.Batch, right &columnar.Batch, pairs []JoinPair, offset int, take int, left_kinds []schema.FieldKind, right_kinds []schema.FieldKind, semi_or_anti bool, out_schema &schema.Schema, nan_pol columnar.NaNPolicy) !columnar.Batch {
-	mut sum_sbytes := sum_var_bytes_for_rows(left, left_kinds, pairs, offset, take, true)!
+fn build_join_output_batch_views(l_views []TopNOutColView, r_views []TopNOutColView, pairs []JoinPair, offset int, take int, semi_or_anti bool, out_schema &schema.Schema, nan_pol columnar.NaNPolicy) !columnar.Batch {
+	mut sum_sbytes := sum_var_bytes_for_views(l_views, pairs, offset, take, true)!
 	if !semi_or_anti {
-		sum_sbytes += sum_var_bytes_for_rows(right, right_kinds, pairs, offset, take, false)!
+		sum_sbytes += sum_var_bytes_for_views(r_views, pairs, offset, take, false)!
 	}
 	max_sbytes := if sum_sbytes == 0 {
 		1
@@ -556,16 +520,16 @@ fn build_join_output_batch(left &columnar.Batch, right &columnar.Batch, pairs []
 			return err
 		}
 	}
-	ln := left_kinds.len
+	ln := l_views.len
 	for i in 0 .. take {
 		p := pairs[offset + i]
-		copy_row_cols_into_builder(left, int(p.left_row), mut bb, 0, left_kinds) or {
+		copy_row_views_into_builder(l_views, int(p.left_row), mut bb, 0) or {
 			bb.destroy()
 			free_slot(bb)
 			return err
 		}
 		if !semi_or_anti {
-			copy_row_cols_into_builder(right, int(p.right_row), mut bb, ln, right_kinds) or {
+			copy_row_views_into_builder(r_views, int(p.right_row), mut bb, ln) or {
 				bb.destroy()
 				free_slot(bb)
 				return err
@@ -582,7 +546,12 @@ fn build_join_output_batch(left &columnar.Batch, right &columnar.Batch, pairs []
 	return res
 }
 
-fn join_single_partition(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, u64) {
+fn join_single_partition_opts(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, enable_bloom bool) !([]columnar.Batch, u64) {
+	return join_single_partition_impl(mut ctx, left, right, cfg, out_schema, sem, exec_cfg,
+		enable_bloom, unsafe { &bool(nil) })
+}
+
+fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, enable_bloom bool, ext_r_matched &bool) !([]columnar.Batch, u64) {
 	check_ctx_ready(&ctx)!
 	mut ls := alloc_slot[schema.Schema]()!
 	unsafe {
@@ -614,11 +583,1015 @@ fn join_single_partition(mut ctx bctx.Context, left &columnar.Batch, right &colu
 	}
 
 	// Account build-side memory against exec_cfg.memory_budget_bytes.
-	build_mem := right.size_bytes() + u64(rrows) * 16 + 64
-	if build_mem > exec_cfg.memory_budget_bytes {
+	base_build_mem := right.size_bytes() + u64(rrows) * 16 + 64
+	if base_build_mem > exec_cfg.memory_budget_bytes {
 		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'join build side exceeds memory budget')
 	}
 
+	mut bloom_words := 0
+	mut bloom_bytes := u64(0)
+	if enable_bloom && rrows >= 64 && lrows >= 64 {
+		cand_words := join_bloom_word_count(rrows)
+		cand_bytes := u64(cand_words) * u64(sizeof(u64))
+		rem_budget := exec_cfg.memory_budget_bytes - base_build_mem
+		if cand_bytes <= rem_budget / 4 {
+			bloom_words = cand_words
+			bloom_bytes = cand_bytes
+		}
+	}
+	build_mem := base_build_mem + bloom_bytes
+
+	mut l_key_views := []AggColView{cap: cfg.on_left.len}
+	mut r_key_views := []AggColView{cap: cfg.on_right.len}
+	mut left_kinds := []schema.FieldKind{cap: ls.field_count()}
+	mut right_kinds := []schema.FieldKind{cap: rs.field_count()}
+	defer {
+		if l_key_views.cap > 0 {
+			unsafe { l_key_views.free() }
+		}
+		if r_key_views.cap > 0 {
+			unsafe { r_key_views.free() }
+		}
+		if left_kinds.cap > 0 {
+			unsafe { left_kinds.free() }
+		}
+		if right_kinds.cap > 0 {
+			unsafe { right_kinds.free() }
+		}
+	}
+	for i in 0 .. ls.field_count() {
+		left_kinds << ls.field_at(i)!.kind
+	}
+	for i in 0 .. rs.field_count() {
+		right_kinds << rs.field_at(i)!.kind
+	}
+	for i in 0 .. cfg.on_left.len {
+		li, lk := find_schema_col_index(ls, cfg.on_left[i])!
+		ri, rk := find_schema_col_index(rs, cfg.on_right[i])!
+		if lk != rk {
+			return errors.new_literal(err_type_mismatch, .invalid_input, 'join key types must match')
+		}
+		l_key_views << resolve_agg_col_view(left, li, lk)!
+		r_key_views << resolve_agg_col_view(right, ri, rk)!
+	}
+
+	hb := hash.new_hash_builder(exec_cfg.hash_seed)
+	mut map_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
+		initial_cap:  16
+		max_cap:      1 << 24
+		max_load_num: 3
+		max_load_den: 4
+		seed:         exec_cfg.hash_seed
+	}, hash.hash_u64_key, hash.eq_u64) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map init failed')
+	}
+	defer {
+		map_buckets.destroy()
+	}
+
+	mut bf := new_join_bloom_filter(bloom_words)
+	defer {
+		bf.destroy()
+	}
+
+	mut r_next := []int{len: rrows, init: -1}
+	mut r_matched := []bool{len: rrows, init: false}
+	defer {
+		if r_next.cap > 0 {
+			unsafe { r_next.free() }
+		}
+		if r_matched.cap > 0 {
+			unsafe { r_matched.free() }
+		}
+	}
+
+	mut pairs := []JoinPair{cap: 16}
+	defer {
+		if pairs.cap > 0 {
+			unsafe { pairs.free() }
+		}
+	}
+
+	single_int_key := cfg.on_left.len == 1 && l_key_views[0].kind in [.i32_t, .i64_t, .u64_t]
+	if single_int_key {
+		ikind := l_key_views[0].kind
+		mut r_ik := []u64{len: rrows, cap: rrows}
+		mut r_is_null := []bool{len: rrows, cap: rrows}
+		mut r_matchable := []bool{len: rrows, cap: rrows}
+		defer {
+			if r_ik.cap > 0 {
+				unsafe { r_ik.free() }
+			}
+			if r_is_null.cap > 0 {
+				unsafe { r_is_null.free() }
+			}
+			if r_matchable.cap > 0 {
+				unsafe { r_matchable.free() }
+			}
+		}
+		null_eq := cfg.null_match == .null_equals_null
+		null_hash := hb.hash_u64(u64(0)) ^ u64(0x517cc1b727220a95)
+		use_bloom_build := bf.valid
+		// Reverse build loop prepends to bucket head, preserving exact ascending duplicate order
+		// without needing a second r_tail_map HashMap.
+		for rr := rrows - 1; rr >= 0; rr-- {
+			mut valid := false
+			mut kval := u64(0)
+			if ikind == .i64_t {
+				if v := r_key_views[0].col_i64.value(rr) {
+					valid = true
+					kval = u64(v)
+				}
+			} else if ikind == .i32_t {
+				if v := r_key_views[0].col_i32.value(rr) {
+					valid = true
+					kval = u64(v)
+				}
+			} else {
+				if v := r_key_views[0].col_u64.value(rr) {
+					valid = true
+					kval = v
+				}
+			}
+			if !valid && !null_eq {
+				continue
+			}
+			r_matchable[rr] = true
+			r_is_null[rr] = !valid
+			r_ik[rr] = kval
+			h := if valid { hb.hash_u64(kval) } else { null_hash }
+			if use_bloom_build {
+				bf.add(h)
+			}
+			if head := map_buckets.get(h) {
+				r_next[rr] = head
+			}
+			map_buckets.set(h, rr) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map full')
+			}
+		}
+
+		mut active_bloom := bf.valid
+		mut bloom_sampled := 0
+		mut bloom_passed := 0
+		for lr := 0; lr < lrows; lr++ {
+			if lr & 1023 == 0 {
+				check_ctx_ready(&ctx)!
+			}
+			mut valid := false
+			mut kval := u64(0)
+			if ikind == .i64_t {
+				if v := l_key_views[0].col_i64.value(lr) {
+					valid = true
+					kval = u64(v)
+				}
+			} else if ikind == .i32_t {
+				if v := l_key_views[0].col_i32.value(lr) {
+					valid = true
+					kval = u64(v)
+				}
+			} else {
+				if v := l_key_views[0].col_u64.value(lr) {
+					valid = true
+					kval = v
+				}
+			}
+			mut match_count := 0
+			if valid || null_eq {
+				h := if valid { hb.hash_u64(kval) } else { null_hash }
+				mut probe_map := true
+				if active_bloom {
+					probe_map = bf.might_contain(h)
+					if bloom_sampled < 2048 {
+						bloom_sampled++
+						if probe_map {
+							bloom_passed++
+						}
+						if bloom_sampled == 2048 && bloom_passed > 921 {
+							active_bloom = false
+						}
+					}
+				}
+				if probe_map {
+					if head := map_buckets.get(h) {
+						mut cur := head
+						mut stop_probe := false
+						for cur >= 0 && !stop_probe {
+							if r_matchable[cur] && r_is_null[cur] == !valid
+								&& (!valid || r_ik[cur] == kval) {
+								match_count++
+								match cfg.kind {
+									.inner, .left_outer {
+										append_join_pair_budgeted(mut pairs, JoinPair{
+											left_row:  i32(lr)
+											right_row: i32(cur)
+										}, build_mem, exec_cfg.memory_budget_bytes)!
+									}
+									.right_outer, .full_outer {
+										r_matched[cur] = true
+										append_join_pair_budgeted(mut pairs, JoinPair{
+											left_row:  i32(lr)
+											right_row: i32(cur)
+										}, build_mem, exec_cfg.memory_budget_bytes)!
+									}
+									.left_semi {
+										append_join_pair_budgeted(mut pairs, JoinPair{
+											left_row:  i32(lr)
+											right_row: i32(-1)
+										}, build_mem, exec_cfg.memory_budget_bytes)!
+										stop_probe = true
+									}
+									.left_anti {
+										stop_probe = true
+									}
+									.unset {}
+								}
+							}
+							cur = r_next[cur]
+						}
+					}
+				}
+			}
+			if match_count == 0 {
+				if cfg.kind in [.left_outer, .full_outer, .left_anti] {
+					append_join_pair_budgeted(mut pairs, JoinPair{
+						left_row:  i32(lr)
+						right_row: i32(-1)
+					}, build_mem, exec_cfg.memory_budget_bytes)!
+				}
+			}
+		}
+	} else {
+		mut r_keys := [][]u8{len: rrows}
+		mut r_matchable := []bool{len: rrows, init: false}
+		mut key_buf := []u8{cap: 64}
+		defer {
+			for i in 0 .. r_keys.len {
+				if r_keys[i].cap > 0 {
+					unsafe { r_keys[i].free() }
+				}
+			}
+			if r_keys.cap > 0 {
+				unsafe { (&array(&r_keys)).free() }
+			}
+			if r_matchable.cap > 0 {
+				unsafe { r_matchable.free() }
+			}
+			if key_buf.cap > 0 {
+				unsafe { key_buf.free() }
+			}
+		}
+
+		use_bloom_build := bf.valid
+		for rr := rrows - 1; rr >= 0; rr-- {
+			mut m := false
+			encode_join_key_views_into(r_key_views, rr, sem, cfg.null_match, mut key_buf,
+				mut &m)!
+			r_matchable[rr] = m
+			if !m {
+				continue
+			}
+			mut kb := []u8{len: key_buf.len, cap: key_buf.len}
+			for bi in 0 .. key_buf.len {
+				kb[bi] = key_buf[bi]
+			}
+			r_keys[rr] = kb
+			h := hb.hash_bytes(key_buf)
+			if use_bloom_build {
+				bf.add(h)
+			}
+			if head := map_buckets.get(h) {
+				r_next[rr] = head
+			}
+			map_buckets.set(h, rr) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map full')
+			}
+		}
+
+		mut active_bloom := bf.valid
+		mut bloom_sampled := 0
+		mut bloom_passed := 0
+		for lr := 0; lr < lrows; lr++ {
+			if lr & 1023 == 0 {
+				check_ctx_ready(&ctx)!
+			}
+			mut m := false
+			encode_join_key_views_into(l_key_views, lr, sem, cfg.null_match, mut key_buf,
+				mut &m)!
+			mut match_count := 0
+			if m {
+				h := hb.hash_bytes(key_buf)
+				mut probe_map := true
+				if active_bloom {
+					probe_map = bf.might_contain(h)
+					if bloom_sampled < 2048 {
+						bloom_sampled++
+						if probe_map {
+							bloom_passed++
+						}
+						if bloom_sampled == 2048 && bloom_passed > 921 {
+							active_bloom = false
+						}
+					}
+				}
+				if probe_map {
+					if head := map_buckets.get(h) {
+						mut cur := head
+						mut stop_probe := false
+						for cur >= 0 && !stop_probe {
+							if r_matchable[cur] && r_keys[cur] == key_buf {
+								match_count++
+								match cfg.kind {
+									.inner, .left_outer {
+										append_join_pair_budgeted(mut pairs, JoinPair{
+											left_row:  i32(lr)
+											right_row: i32(cur)
+										}, build_mem, exec_cfg.memory_budget_bytes)!
+									}
+									.right_outer, .full_outer {
+										r_matched[cur] = true
+										append_join_pair_budgeted(mut pairs, JoinPair{
+											left_row:  i32(lr)
+											right_row: i32(cur)
+										}, build_mem, exec_cfg.memory_budget_bytes)!
+									}
+									.left_semi {
+										append_join_pair_budgeted(mut pairs, JoinPair{
+											left_row:  i32(lr)
+											right_row: i32(-1)
+										}, build_mem, exec_cfg.memory_budget_bytes)!
+										stop_probe = true
+									}
+									.left_anti {
+										stop_probe = true
+									}
+									.unset {}
+								}
+							}
+							cur = r_next[cur]
+						}
+					}
+				}
+			}
+			if match_count == 0 {
+				if cfg.kind in [.left_outer, .full_outer, .left_anti] {
+					append_join_pair_budgeted(mut pairs, JoinPair{
+						left_row:  i32(lr)
+						right_row: i32(-1)
+					}, build_mem, exec_cfg.memory_budget_bytes)!
+				}
+			}
+		}
+	}
+
+	if cfg.kind in [.right_outer, .full_outer] {
+		if ext_r_matched != unsafe { nil } {
+			mut ep := unsafe { ext_r_matched }
+			for rr in 0 .. rrows {
+				if r_matched[rr] {
+					unsafe {
+						ep[rr] = true
+					}
+				}
+			}
+		} else {
+			for rr in 0 .. rrows {
+				if !r_matched[rr] {
+					append_join_pair_budgeted(mut pairs, JoinPair{
+						left_row:  i32(-1)
+						right_row: i32(rr)
+					}, build_mem, exec_cfg.memory_budget_bytes)!
+				}
+			}
+		}
+	}
+
+	semi_or_anti := cfg.kind == .left_semi || cfg.kind == .left_anti
+	nan_col := make_col_nan_policy(sem.nan_policy)
+	mut l_views := resolve_batch_out_views(left, left_kinds)!
+	mut r_views := if !semi_or_anti {
+		resolve_batch_out_views(right, right_kinds) or {
+			if l_views.cap > 0 {
+				unsafe { l_views.free() }
+			}
+			return err
+		}
+	} else {
+		[]TopNOutColView{}
+	}
+	defer {
+		if l_views.cap > 0 {
+			unsafe { l_views.free() }
+		}
+		if r_views.cap > 0 {
+			unsafe { r_views.free() }
+		}
+	}
+
+	n_out := ceil_div_pos(pairs.len, exec_cfg.batch_size)
+	mut out_batches := []columnar.Batch{cap: n_out}
+	mut ok := false
+	defer {
+		if !ok {
+			for i in 0 .. out_batches.len {
+				out_batches[i].destroy()
+			}
+			if out_batches.cap > 0 {
+				unsafe { (&array(&out_batches)).free() }
+			}
+		}
+	}
+	mut offset := 0
+	for offset < pairs.len {
+		check_ctx_ready(&ctx)!
+		rem := pairs.len - offset
+		take := if rem < exec_cfg.batch_size { rem } else { exec_cfg.batch_size }
+		b := build_join_output_batch_views(l_views, r_views, pairs, offset, take, semi_or_anti,
+			out_schema, nan_col)!
+		out_batches << b
+		offset += take
+	}
+	ok = true
+	pairs_mem := u64(pairs.len) * u64(sizeof(JoinPair))
+	return out_batches, build_mem + pairs_mem
+}
+
+fn join_single_partition(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, u64) {
+	return join_single_partition_opts(mut ctx, left, right, cfg, out_schema, sem, exec_cfg,
+		true) or {
+		// If optional Bloom memory pushed a borderline join over memory_budget_bytes,
+		// retry once without Bloom so Bloom never causes a previously valid join to fail or spill.
+		if errors.code_of(err) == err_memory_budget_exceeded && right.row_count() >= 64
+			&& left.row_count() >= 64 {
+			base_build := right.size_bytes() + u64(right.row_count()) * 16 + 64
+			if base_build <= exec_cfg.memory_budget_bytes {
+				errors.destroy_error(err)
+				return join_single_partition_opts(mut ctx, left, right, cfg, out_schema,
+					sem, exec_cfg, false)
+			}
+		}
+		return err
+	}
+}
+
+const radix_max_depth = 6
+const radix_unmatched_tag = u8(255)
+
+struct RadixPartTask {
+	l_spill_id int
+	r_spill_id int
+	depth      int
+}
+
+struct RadixScatterResult {
+mut:
+	counts    []int
+	offsets   []int
+	scattered []int
+	unmatched []int
+}
+
+fn destroy_radix_scatter(mut r RadixScatterResult) {
+	if r.counts.cap > 0 {
+		unsafe { r.counts.free() }
+	}
+	if r.offsets.cap > 0 {
+		unsafe { r.offsets.free() }
+	}
+	if r.scattered.cap > 0 {
+		unsafe { r.scattered.free() }
+	}
+	if r.unmatched.cap > 0 {
+		unsafe { r.unmatched.free() }
+	}
+	r = RadixScatterResult{}
+}
+
+fn radix_depth_seed(base hash.HashSeed, depth int) hash.HashSeed {
+	if depth == 0 {
+		return base
+	}
+	d := u64(depth)
+	return hash.HashSeed{
+		k0: base.k0 ^ (d * u64(0x9e3779b97f4a7c15))
+		k1: base.k1 ^ (d * u64(0xbf58476d1ce4e5b9))
+	}
+}
+
+fn choose_radix_parts(r_build_mem u64, r_rows int, budget u64) int {
+	target := if budget / 2 > 64 { budget / 2 } else { u64(64) }
+	mut p := 4
+	for p < 64 && u64(p) * target < r_build_mem && p * 2 <= r_rows {
+		p <<= 1
+	}
+	return p
+}
+
+fn radix_scatter_side(src &columnar.Batch, key_idx []int, key_kinds []schema.FieldKind, num_parts int, hb hash.HashBuilder, sem PlanSemantics, null_match NullMatchPolicy) !RadixScatterResult {
+	rc := src.row_count()
+	mut key_views := []AggColView{cap: key_idx.len}
+	mut key_buf := []u8{cap: 64}
+	mut row_bucket := []u8{len: rc, cap: rc}
+	mut counts := []int{len: num_parts, cap: num_parts}
+	mut ok := false
+	defer {
+		if key_views.cap > 0 {
+			unsafe { key_views.free() }
+		}
+		if key_buf.cap > 0 {
+			unsafe { key_buf.free() }
+		}
+		if row_bucket.cap > 0 {
+			unsafe { row_bucket.free() }
+		}
+		if !ok && counts.cap > 0 {
+			unsafe { counts.free() }
+		}
+	}
+	for i in 0 .. key_idx.len {
+		key_views << resolve_agg_col_view(src, key_idx[i], key_kinds[i])!
+	}
+	mask := u64(num_parts - 1)
+	mut matchable_cnt := 0
+	mut unmatched_cnt := 0
+	for r := 0; r < rc; r++ {
+		mut m := false
+		encode_join_key_views_into(key_views, r, sem, null_match, mut key_buf, mut &m)!
+		if !m {
+			row_bucket[r] = radix_unmatched_tag
+			unmatched_cnt++
+		} else {
+			p := int(hb.hash_bytes(key_buf) & mask)
+			row_bucket[r] = u8(p)
+			counts[p]++
+			matchable_cnt++
+		}
+	}
+	mut offsets := []int{len: num_parts + 1, cap: num_parts + 1}
+	mut cursor := []int{len: num_parts, cap: num_parts}
+	defer {
+		if cursor.cap > 0 {
+			unsafe { cursor.free() }
+		}
+		if !ok && offsets.cap > 0 {
+			unsafe { offsets.free() }
+		}
+	}
+	mut run := 0
+	for p := 0; p < num_parts; p++ {
+		offsets[p] = run
+		cursor[p] = run
+		run += counts[p]
+	}
+	offsets[num_parts] = run
+
+	mut scattered := []int{len: matchable_cnt, cap: matchable_cnt}
+	mut unmatched := []int{len: unmatched_cnt, cap: unmatched_cnt}
+	mut u_pos := 0
+	for r := 0; r < rc; r++ {
+		b := row_bucket[r]
+		if b == radix_unmatched_tag {
+			unmatched[u_pos] = r
+			u_pos++
+		} else {
+			bi := int(b)
+			scattered[cursor[bi]] = r
+			cursor[bi]++
+		}
+	}
+	ok = true
+	return RadixScatterResult{
+		counts:    counts
+		offsets:   offsets
+		scattered: scattered
+		unmatched: unmatched
+	}
+}
+
+fn build_partition_batch_views(views []TopNOutColView, rows []int, start int, count int, s &schema.Schema, nan_pol columnar.NaNPolicy) !columnar.Batch {
+	mut sum_sbytes := u64(0)
+	for ci in 0 .. views.len {
+		if views[ci].kind == .string_t {
+			for i := 0; i < count; i++ {
+				ts, valid := views[ci].col_str.at(rows[start + i])!
+				if valid {
+					sum_sbytes += u64(ts.len())
+				}
+			}
+		} else if views[ci].kind == .bytes_t {
+			for i := 0; i < count; i++ {
+				v, valid := views[ci].col_bytes.at(rows[start + i])!
+				if valid {
+					sum_sbytes += u64(v.len())
+				}
+			}
+		}
+	}
+	max_sbytes := if sum_sbytes == 0 {
+		1
+	} else if sum_sbytes > u64(max_i32) {
+		max_i32
+	} else {
+		int(sum_sbytes)
+	}
+	max_r := if count > 0 { count } else { 1 }
+	mut bb := alloc_slot[columnar.BatchBuilder]()!
+	unsafe {
+		*bb = columnar.new_batch_builder(s, columnar.BatchConfig{
+			max_rows:         max_r
+			max_string_bytes: max_sbytes
+			nan_policy:       nan_pol
+		}) or {
+			free_slot(bb)
+			return err
+		}
+	}
+	for i := 0; i < count; i++ {
+		copy_row_views_into_builder(views, rows[start + i], mut bb, 0) or {
+			bb.destroy()
+			free_slot(bb)
+			return err
+		}
+	}
+	res := bb.finish() or {
+		bb.destroy()
+		free_slot(bb)
+		return err
+	}
+	bb.destroy()
+	free_slot(bb)
+	return res
+}
+
+fn all_matchable_keys_identical(src &columnar.Batch, key_idx []int, key_kinds []schema.FieldKind, sem PlanSemantics, null_match NullMatchPolicy) !int {
+	rc := src.row_count()
+	mut key_views := []AggColView{cap: key_idx.len}
+	mut first_key := []u8{cap: 64}
+	mut cur_key := []u8{cap: 64}
+	defer {
+		if key_views.cap > 0 {
+			unsafe { key_views.free() }
+		}
+		if first_key.cap > 0 {
+			unsafe { first_key.free() }
+		}
+		if cur_key.cap > 0 {
+			unsafe { cur_key.free() }
+		}
+	}
+	for i in 0 .. key_idx.len {
+		key_views << resolve_agg_col_view(src, key_idx[i], key_kinds[i])!
+	}
+	mut has_first := false
+	for r := 0; r < rc; r++ {
+		mut m := false
+		encode_join_key_views_into(key_views, r, sem, null_match, mut cur_key, mut &m)!
+		if !m {
+			continue
+		}
+		if !has_first {
+			ensure_u8_buf_cap(mut first_key, cur_key.len)
+			for b in cur_key {
+				first_key << b
+			}
+			has_first = true
+		} else if cur_key != first_key {
+			return 0
+		}
+	}
+	return 1
+}
+
+fn emit_unmatched_side_batches(mut ctx bctx.Context, l_views []TopNOutColView, r_views []TopNOutColView, rows []int, start int, count int, is_left bool, semi_or_anti bool, out_schema &schema.Schema, nan_pol columnar.NaNPolicy, batch_size int, budget_bytes u64, mut peak_mem &u64, mut out_batches []columnar.Batch) ! {
+	if count <= 0 {
+		return
+	}
+	pair_sz := u64(sizeof(JoinPair))
+	if budget_bytes < pair_sz {
+		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'unmatched join pairs exceed memory_budget_bytes')
+	}
+	max_by_budget := budget_bytes / pair_sz
+	mut eff_batch := batch_size
+	if u64(eff_batch) > max_by_budget {
+		eff_batch = int(max_by_budget)
+	}
+	if eff_batch < 1 {
+		eff_batch = 1
+	}
+	chunk_cap := if count < eff_batch { count } else { eff_batch }
+	chunk_mem := u64(chunk_cap) * pair_sz
+	if chunk_mem > unsafe { *peak_mem } {
+		unsafe {
+			*peak_mem = chunk_mem
+		}
+	}
+	mut chunk := []JoinPair{cap: chunk_cap}
+	defer {
+		if chunk.cap > 0 {
+			unsafe { chunk.free() }
+		}
+	}
+	mut off := 0
+	for off < count {
+		check_ctx_ready(&ctx)!
+		rem := count - off
+		take := if rem < eff_batch { rem } else { eff_batch }
+		chunk.clear()
+		for i := 0; i < take; i++ {
+			r := rows[start + off + i]
+			if is_left {
+				chunk << JoinPair{
+					left_row:  i32(r)
+					right_row: i32(-1)
+				}
+			} else {
+				chunk << JoinPair{
+					left_row:  i32(-1)
+					right_row: i32(r)
+				}
+			}
+		}
+		b := build_join_output_batch_views(l_views, r_views, chunk, 0, take, semi_or_anti,
+			out_schema, nan_pol)!
+		append_batch_owned(mut out_batches, b)
+		off += take
+	}
+}
+
+fn append_radix_task(mut tasks []RadixPartTask, t RadixPartTask) {
+	if tasks.len >= tasks.cap {
+		new_cap := if tasks.cap == 0 { 16 } else { tasks.cap * 2 }
+		mut next := []RadixPartTask{cap: new_cap}
+		for item in tasks {
+			next << item
+		}
+		if tasks.cap > 0 {
+			unsafe { tasks.free() }
+		}
+		unsafe {
+			tasks = next
+		}
+	}
+	tasks << t
+}
+
+fn radix_partition_and_enqueue(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, ls &schema.Schema, rs &schema.Schema, left_kinds []schema.FieldKind, right_kinds []schema.FieldKind, l_key_idx []int, r_key_idx []int, key_kinds []schema.FieldKind, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, start_depth int, require_split bool, mut spill SpillStore, mut tasks []RadixPartTask, mut peak_mem &u64, mut out_batches []columnar.Batch) ! {
+	r_build_mem := right.size_bytes() + u64(right.row_count()) * 16 + 64
+	num_parts := choose_radix_parts(r_build_mem, right.row_count(), exec_cfg.memory_budget_bytes)
+	mut eff_depth := start_depth
+	mut hb := hash.new_hash_builder(radix_depth_seed(exec_cfg.hash_seed, eff_depth))
+	mut r_sc := radix_scatter_side(right, r_key_idx, key_kinds, num_parts, hb, sem, cfg.null_match)!
+	defer {
+		destroy_radix_scatter(mut r_sc)
+	}
+	if require_split {
+		for {
+			mut non_empty_r := 0
+			for p := 0; p < num_parts; p++ {
+				if r_sc.counts[p] > 0 {
+					non_empty_r++
+				}
+			}
+			if r_sc.unmatched.len > 0 {
+				non_empty_r++
+			}
+			if non_empty_r >= 2 {
+				break
+			}
+			// Distinguish true identical heavy-hitter keys from an incidental hash collision:
+			// identical keys cannot be split by any salt; distinct colliding keys retry with the next salt up to radix_max_depth.
+			ident := all_matchable_keys_identical(right, r_key_idx, key_kinds, sem, cfg.null_match)!
+			if ident != 0 || eff_depth >= radix_max_depth {
+				return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'heavy-hitter join partition cannot be split further within memory budget')
+			}
+			eff_depth++
+			hb = hash.new_hash_builder(radix_depth_seed(exec_cfg.hash_seed, eff_depth))
+			destroy_radix_scatter(mut r_sc)
+			r_sc = radix_scatter_side(right, r_key_idx, key_kinds, num_parts, hb, sem,
+				cfg.null_match)!
+		}
+	}
+	mut l_sc := radix_scatter_side(left, l_key_idx, key_kinds, num_parts, hb, sem, cfg.null_match)!
+	defer {
+		destroy_radix_scatter(mut l_sc)
+	}
+
+	semi_or_anti := cfg.kind == .left_semi || cfg.kind == .left_anti
+	emit_unmatched_left := cfg.kind in [.left_outer, .full_outer, .left_anti]
+	emit_unmatched_right := cfg.kind in [.right_outer, .full_outer]
+	nan_col := make_col_nan_policy(sem.nan_policy)
+
+	mut l_views := resolve_batch_out_views(left, left_kinds)!
+	mut r_views := resolve_batch_out_views(right, right_kinds) or {
+		if l_views.cap > 0 {
+			unsafe { l_views.free() }
+		}
+		return err
+	}
+	defer {
+		if l_views.cap > 0 {
+			unsafe { l_views.free() }
+		}
+		if r_views.cap > 0 {
+			unsafe { r_views.free() }
+		}
+	}
+
+	if emit_unmatched_left && l_sc.unmatched.len > 0 {
+		emit_unmatched_side_batches(mut ctx, l_views, r_views, l_sc.unmatched, 0, l_sc.unmatched.len,
+			true, semi_or_anti, out_schema, nan_col, exec_cfg.batch_size, exec_cfg.memory_budget_bytes,
+			mut peak_mem, mut out_batches)!
+	}
+	if emit_unmatched_right && r_sc.unmatched.len > 0 {
+		emit_unmatched_side_batches(mut ctx, l_views, r_views, r_sc.unmatched, 0, r_sc.unmatched.len,
+			false, semi_or_anti, out_schema, nan_col, exec_cfg.batch_size, exec_cfg.memory_budget_bytes,
+			mut peak_mem, mut out_batches)!
+	}
+
+	for p := 0; p < num_parts; p++ {
+		lc := l_sc.counts[p]
+		rc := r_sc.counts[p]
+		if lc == 0 && rc == 0 {
+			continue
+		}
+		if rc == 0 {
+			if emit_unmatched_left {
+				emit_unmatched_side_batches(mut ctx, l_views, r_views, l_sc.scattered,
+					l_sc.offsets[p], lc, true, semi_or_anti, out_schema, nan_col, exec_cfg.batch_size,
+					exec_cfg.memory_budget_bytes, mut peak_mem, mut out_batches)!
+			}
+			continue
+		}
+		if lc == 0 {
+			if emit_unmatched_right {
+				emit_unmatched_side_batches(mut ctx, l_views, r_views, r_sc.scattered,
+					r_sc.offsets[p], rc, false, semi_or_anti, out_schema, nan_col, exec_cfg.batch_size,
+					exec_cfg.memory_budget_bytes, mut peak_mem, mut out_batches)!
+			}
+			continue
+		}
+		// Use .allow_nan for internal spill partition transport so non-key payload columns
+		// unused by .left_semi/.left_anti preserve exact parity with the in-memory path;
+		// key encoding and output materialization still enforce sem.nan_policy strictly.
+		mut lb := alloc_slot[columnar.Batch]()!
+		unsafe {
+			*lb = build_partition_batch_views(l_views, l_sc.scattered, l_sc.offsets[p],
+				lc, ls, .allow_nan) or {
+				free_slot(lb)
+				return err
+			}
+		}
+		lid := spill.spill_batch(lb) or {
+			lb.destroy()
+			free_slot(lb)
+			return err
+		}
+		lb.destroy()
+		free_slot(lb)
+
+		mut rb := alloc_slot[columnar.Batch]()!
+		unsafe {
+			*rb = build_partition_batch_views(r_views, r_sc.scattered, r_sc.offsets[p],
+				rc, rs, .allow_nan) or {
+				free_slot(rb)
+				return err
+			}
+		}
+		rid := spill.spill_batch(rb) or {
+			rb.destroy()
+			free_slot(rb)
+			return err
+		}
+		rb.destroy()
+		free_slot(rb)
+		append_radix_task(mut tasks, RadixPartTask{
+			l_spill_id: lid
+			r_spill_id: rid
+			depth:      eff_depth
+		})
+	}
+}
+
+fn probe_chunked_left_against_right(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, left_kinds []schema.FieldKind, right_kinds []schema.FieldKind, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, mut out_batches []columnar.Batch) !u64 {
+	lrows := left.row_count()
+	rrows := right.row_count()
+	track_right := cfg.kind in [.right_outer, .full_outer]
+	mut r_matched_all := if track_right { []bool{len: rrows, cap: rrows} } else { []bool{} }
+	defer {
+		if r_matched_all.cap > 0 {
+			unsafe { r_matched_all.free() }
+		}
+	}
+	ext_ptr := if track_right && rrows > 0 {
+		unsafe { &r_matched_all[0] }
+	} else {
+		unsafe { &bool(nil) }
+	}
+	mut chunk_len := if lrows / 2 > 0 { lrows / 2 } else { 1 }
+	mut off := 0
+	mut peak := u64(0)
+	for off < lrows {
+		check_ctx_ready(&ctx)!
+		rem := lrows - off
+		take := if rem < chunk_len { rem } else { chunk_len }
+		mut l_slice := alloc_slot[columnar.Batch]()!
+		unsafe {
+			*l_slice = left.slice(off, take) or {
+				free_slot(l_slice)
+				return err
+			}
+		}
+		part_batches, pmem := join_single_partition_impl(mut ctx, l_slice, right, cfg,
+			out_schema, sem, exec_cfg, true, ext_ptr) or {
+			l_slice.destroy()
+			free_slot(l_slice)
+			if errors.code_of(err) == err_memory_budget_exceeded && take > 1 {
+				errors.destroy_error(err)
+				chunk_len = take / 2
+				continue
+			}
+			return err
+		}
+		l_slice.destroy()
+		free_slot(l_slice)
+		if pmem > peak {
+			peak = pmem
+		}
+		for pb in part_batches {
+			append_batch_owned(mut out_batches, pb)
+		}
+		if part_batches.cap > 0 {
+			unsafe { (&array(&part_batches)).free() }
+		}
+		off += take
+	}
+	if track_right {
+		mut unmatched_r := []int{cap: rrows}
+		defer {
+			if unmatched_r.cap > 0 {
+				unsafe { unmatched_r.free() }
+			}
+		}
+		for rr := 0; rr < rrows; rr++ {
+			if !r_matched_all[rr] {
+				unmatched_r << rr
+			}
+		}
+		if unmatched_r.len > 0 {
+			nan_col := make_col_nan_policy(sem.nan_policy)
+			mut l_views := resolve_batch_out_views(left, left_kinds)!
+			mut r_views := resolve_batch_out_views(right, right_kinds) or {
+				if l_views.cap > 0 {
+					unsafe { l_views.free() }
+				}
+				return err
+			}
+			defer {
+				if l_views.cap > 0 {
+					unsafe { l_views.free() }
+				}
+				if r_views.cap > 0 {
+					unsafe { r_views.free() }
+				}
+			}
+			emit_unmatched_side_batches(mut ctx, l_views, r_views, unmatched_r, 0, unmatched_r.len,
+				false, false, out_schema, nan_col, exec_cfg.batch_size, exec_cfg.memory_budget_bytes,
+				mut &peak, mut out_batches)!
+		}
+	}
+	return peak
+}
+
+fn join_radix_spilled(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, u64, u64, u64) {
+	mut spill := new_spill_store(exec_cfg.spill_policy, exec_cfg.spill_dir, exec_cfg.max_spill_bytes)!
+	defer {
+		spill.destroy()
+	}
+	mut ls := alloc_slot[schema.Schema]()!
+	unsafe {
+		*ls = left.clone_schema() or {
+			free_slot(ls)
+			return err
+		}
+	}
+	defer {
+		ls.destroy()
+		free_slot(ls)
+	}
+	mut rs := alloc_slot[schema.Schema]()!
+	unsafe {
+		*rs = right.clone_schema() or {
+			free_slot(rs)
+			return err
+		}
+	}
+	defer {
+		rs.destroy()
+		free_slot(rs)
+	}
 	mut l_key_idx := []int{cap: cfg.on_left.len}
 	mut r_key_idx := []int{cap: cfg.on_right.len}
 	mut key_kinds := []schema.FieldKind{cap: cfg.on_left.len}
@@ -658,414 +1631,13 @@ fn join_single_partition(mut ctx bctx.Context, left &columnar.Batch, right &colu
 		key_kinds << lk
 	}
 
-	hb := hash.new_hash_builder(exec_cfg.hash_seed)
-	mut map_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
-		initial_cap:  16
-		max_cap:      1 << 24
-		max_load_num: 3
-		max_load_den: 4
-		seed:         exec_cfg.hash_seed
-	}, hash.hash_u64_key, hash.eq_u64) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map init failed')
-	}
-	defer {
-		map_buckets.destroy()
-	}
-
-	mut r_next := []int{len: rrows, init: -1}
-	defer {
-		if r_next.cap > 0 {
-			unsafe { r_next.free() }
-		}
-	}
-	mut r_tail_map := hash.new_hash_map[u64, int](hash.HashMapConfig{
-		initial_cap:  16
-		max_cap:      1 << 24
-		max_load_num: 3
-		max_load_den: 4
-		seed:         exec_cfg.hash_seed
-	}, hash.hash_u64_key, hash.eq_u64) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join tail map init failed')
-	}
-	mut r_keys := [][]u8{len: rrows}
-	mut r_matchable := []bool{len: rrows, init: false}
-	mut r_matched := []bool{len: rrows, init: false}
-	defer {
-		r_tail_map.destroy()
-		for i in 0 .. r_keys.len {
-			if r_keys[i].cap > 0 {
-				unsafe { r_keys[i].free() }
-			}
-		}
-		if r_keys.cap > 0 {
-			unsafe { (&array(&r_keys)).free() }
-		}
-		if r_matchable.cap > 0 {
-			unsafe { r_matchable.free() }
-		}
-		if r_matched.cap > 0 {
-			unsafe { r_matched.free() }
-		}
-	}
-
-	mut key_buf := []u8{cap: 64}
-	defer {
-		if key_buf.cap > 0 {
-			unsafe { key_buf.free() }
-		}
-	}
-
-	for rr in 0 .. rrows {
-		mut m := false
-		encode_join_key_into(right, r_key_idx, key_kinds, rr, sem, cfg.null_match,
-			mut key_buf, mut &m)!
-		r_matchable[rr] = m
-		if !m {
-			continue
-		}
-		mut kb := []u8{len: key_buf.len, cap: key_buf.len}
-		for bi in 0 .. key_buf.len {
-			kb[bi] = key_buf[bi]
-		}
-		r_keys[rr] = kb
-		h := hb.hash_bytes(key_buf)
-		if tail := r_tail_map.get(h) {
-			r_next[tail] = rr
-			r_tail_map.set(h, rr) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join tail map full')
-			}
-		} else {
-			map_buckets.set(h, rr) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map full')
-			}
-			r_tail_map.set(h, rr) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join tail map full')
-			}
-		}
-	}
-
-	mut pairs := []JoinPair{cap: 16}
-	defer {
-		if pairs.cap > 0 {
-			unsafe { pairs.free() }
-		}
-	}
-
-	for lr in 0 .. lrows {
-		if lr & 1023 == 0 {
-			check_ctx_ready(&ctx)!
-		}
-		mut m := false
-		encode_join_key_into(left, l_key_idx, key_kinds, lr, sem, cfg.null_match,
-			mut key_buf, mut &m)!
-		mut match_count := 0
-		if m {
-			h := hb.hash_bytes(key_buf)
-			if head := map_buckets.get(h) {
-				mut cur := head
-				mut stop_probe := false
-				for cur >= 0 && !stop_probe {
-					if r_matchable[cur] && r_keys[cur] == key_buf {
-						match_count++
-						match cfg.kind {
-							.inner, .left_outer {
-								append_join_pair_budgeted(mut pairs, JoinPair{
-									left_row:  i32(lr)
-									right_row: i32(cur)
-								}, build_mem, exec_cfg.memory_budget_bytes)!
-							}
-							.right_outer, .full_outer {
-								r_matched[cur] = true
-								append_join_pair_budgeted(mut pairs, JoinPair{
-									left_row:  i32(lr)
-									right_row: i32(cur)
-								}, build_mem, exec_cfg.memory_budget_bytes)!
-							}
-							.left_semi {
-								append_join_pair_budgeted(mut pairs, JoinPair{
-									left_row:  i32(lr)
-									right_row: i32(-1)
-								}, build_mem, exec_cfg.memory_budget_bytes)!
-								stop_probe = true
-							}
-							.left_anti {
-								stop_probe = true
-							}
-							.unset {}
-						}
-					}
-					cur = r_next[cur]
-				}
-			}
-		}
-		if match_count == 0 {
-			if cfg.kind in [.left_outer, .full_outer, .left_anti] {
-				append_join_pair_budgeted(mut pairs, JoinPair{
-					left_row:  i32(lr)
-					right_row: i32(-1)
-				}, build_mem, exec_cfg.memory_budget_bytes)!
-			}
-		}
-	}
-
-	if cfg.kind in [.right_outer, .full_outer] {
-		for rr in 0 .. rrows {
-			if !r_matched[rr] {
-				append_join_pair_budgeted(mut pairs, JoinPair{
-					left_row:  i32(-1)
-					right_row: i32(rr)
-				}, build_mem, exec_cfg.memory_budget_bytes)!
-			}
-		}
-	}
-
-	semi_or_anti := cfg.kind == .left_semi || cfg.kind == .left_anti
-	nan_col := make_col_nan_policy(sem.nan_policy)
-	n_out := ceil_div_pos(pairs.len, exec_cfg.batch_size)
-	mut out_batches := []columnar.Batch{cap: n_out}
-	mut ok := false
-	defer {
-		if !ok {
-			for i in 0 .. out_batches.len {
-				out_batches[i].destroy()
-			}
-			if out_batches.cap > 0 {
-				unsafe { out_batches.free() }
-			}
-		}
-	}
-	mut offset := 0
-	for offset < pairs.len {
-		check_ctx_ready(&ctx)!
-		rem := pairs.len - offset
-		take := if rem < exec_cfg.batch_size { rem } else { exec_cfg.batch_size }
-		b := build_join_output_batch(left, right, pairs, offset, take, left_kinds, right_kinds,
-			semi_or_anti, out_schema, nan_col)!
-		out_batches << b
-		offset += take
-	}
-	ok = true
-	pairs_mem := u64(pairs.len) * u64(sizeof(JoinPair))
-	return out_batches, build_mem + pairs_mem
-}
-
-fn build_partition_batch(src &columnar.Batch, rows []int, s &schema.Schema, nan_pol columnar.NaNPolicy) !columnar.Batch {
-	cols := s.field_count()
-	mut col_kinds := []schema.FieldKind{cap: cols}
-	defer {
-		if col_kinds.cap > 0 {
-			unsafe { col_kinds.free() }
-		}
-	}
-	for ci in 0 .. cols {
-		col_kinds << s.field_at(ci)!.kind
-	}
-	mut sum_sbytes := u64(0)
-	for ci in 0 .. cols {
-		if col_kinds[ci] == .string_t {
-			sv := src.string_column_at(ci)!
-			for r in rows {
-				ts, valid := sv.at(r)!
-				if valid {
-					sum_sbytes += u64(ts.len())
-				}
-			}
-		} else if col_kinds[ci] == .bytes_t {
-			bv := src.bytes_column_at(ci)!
-			for r in rows {
-				v, valid := bv.at(r)!
-				if valid {
-					sum_sbytes += u64(v.len())
-				}
-			}
-		}
-	}
-	max_sbytes := if sum_sbytes == 0 {
-		1
-	} else if sum_sbytes > u64(max_i32) {
-		max_i32
-	} else {
-		int(sum_sbytes)
-	}
-	max_r := if rows.len > 0 { rows.len } else { 1 }
-	mut bb := alloc_slot[columnar.BatchBuilder]()!
-	unsafe {
-		*bb = columnar.new_batch_builder(s, columnar.BatchConfig{
-			max_rows:         max_r
-			max_string_bytes: max_sbytes
-			nan_policy:       nan_pol
-		}) or {
-			free_slot(bb)
-			return err
-		}
-	}
-	for r in rows {
-		copy_row_cols_into_builder(src, r, mut bb, 0, col_kinds) or {
-			bb.destroy()
-			free_slot(bb)
-			return err
-		}
-	}
-	res := bb.finish() or {
-		bb.destroy()
-		free_slot(bb)
-		return err
-	}
-	bb.destroy()
-	free_slot(bb)
-	return res
-}
-
-fn join_grace_spilled(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, u64, u64, u64) {
-	mut spill := new_spill_store(exec_cfg.spill_policy, exec_cfg.spill_dir, exec_cfg.max_spill_bytes)!
-	defer {
-		spill.destroy()
-	}
-	mut ls := alloc_slot[schema.Schema]()!
-	unsafe {
-		*ls = left.clone_schema() or {
-			free_slot(ls)
-			return err
-		}
-	}
-	mut rs := alloc_slot[schema.Schema]()!
-	unsafe {
-		*rs = right.clone_schema() or {
-			ls.destroy()
-			free_slot(ls)
-			free_slot(rs)
-			return err
-		}
-	}
-	defer {
-		ls.destroy()
-		rs.destroy()
-		free_slot(ls)
-		free_slot(rs)
-	}
-	mut l_key_idx := []int{cap: cfg.on_left.len}
-	mut r_key_idx := []int{cap: cfg.on_right.len}
-	mut key_kinds := []schema.FieldKind{cap: cfg.on_left.len}
-	defer {
-		if l_key_idx.cap > 0 {
-			unsafe { l_key_idx.free() }
-		}
-		if r_key_idx.cap > 0 {
-			unsafe { r_key_idx.free() }
-		}
-		if key_kinds.cap > 0 {
-			unsafe { key_kinds.free() }
-		}
-	}
-	for i in 0 .. cfg.on_left.len {
-		li, lk := find_schema_col_index(ls, cfg.on_left[i])!
-		ri, rk := find_schema_col_index(rs, cfg.on_right[i])!
-		if lk != rk {
-			return errors.new_literal(err_type_mismatch, .invalid_input, 'join key types must match')
-		}
-		l_key_idx << li
-		r_key_idx << ri
-		key_kinds << lk
-	}
-
-	num_parts := 4
-	hb := hash.new_hash_builder(exec_cfg.hash_seed)
-	mut l_parts := [][]int{len: num_parts}
-	mut r_parts := [][]int{len: num_parts}
-	for p in 0 .. num_parts {
-		l_parts[p] = []int{cap: left.row_count()}
-		r_parts[p] = []int{cap: right.row_count()}
-	}
-	defer {
-		for p in 0 .. num_parts {
-			if l_parts[p].cap > 0 {
-				unsafe { l_parts[p].free() }
-			}
-			if r_parts[p].cap > 0 {
-				unsafe { r_parts[p].free() }
-			}
-		}
-		unsafe {
-			(&array(&l_parts)).free()
-			(&array(&r_parts)).free()
-		}
-	}
-	mut key_buf := []u8{cap: 64}
-	defer {
-		if key_buf.cap > 0 {
-			unsafe { key_buf.free() }
-		}
-	}
-
-	for lr in 0 .. left.row_count() {
-		mut m := false
-		encode_join_key_into(left, l_key_idx, key_kinds, lr, sem, cfg.null_match,
-			mut key_buf, mut &m)!
-		p := if m { int(hb.hash_bytes(key_buf) & u64(num_parts - 1)) } else { 0 }
-		l_parts[p] << lr
-	}
-	for rr in 0 .. right.row_count() {
-		mut m := false
-		encode_join_key_into(right, r_key_idx, key_kinds, rr, sem, cfg.null_match,
-			mut key_buf, mut &m)!
-		p := if m { int(hb.hash_bytes(key_buf) & u64(num_parts - 1)) } else { 0 }
-		r_parts[p] << rr
-	}
-
-	nan_col := make_col_nan_policy(sem.nan_policy)
-	mut l_spill_ids := []int{len: num_parts, init: -1}
-	mut r_spill_ids := []int{len: num_parts, init: -1}
-	defer {
-		if l_spill_ids.cap > 0 {
-			unsafe { l_spill_ids.free() }
-		}
-		if r_spill_ids.cap > 0 {
-			unsafe { r_spill_ids.free() }
-		}
-	}
-
-	for p in 0 .. num_parts {
-		mut lb := alloc_slot[columnar.Batch]()!
-		unsafe {
-			*lb = build_partition_batch(left, l_parts[p], ls, nan_col) or {
-				free_slot(lb)
-				return err
-			}
-		}
-		lid := spill.spill_batch(lb) or {
-			lb.destroy()
-			free_slot(lb)
-			return err
-		}
-		lb.destroy()
-		free_slot(lb)
-		l_spill_ids[p] = lid
-
-		mut rb := alloc_slot[columnar.Batch]()!
-		unsafe {
-			*rb = build_partition_batch(right, r_parts[p], rs, nan_col) or {
-				free_slot(rb)
-				return err
-			}
-		}
-		rid := spill.spill_batch(rb) or {
-			rb.destroy()
-			free_slot(rb)
-			return err
-		}
-		rb.destroy()
-		free_slot(rb)
-		r_spill_ids[p] = rid
-	}
-
 	mut out_batches := []columnar.Batch{cap: 8}
+	mut tasks := []RadixPartTask{cap: 32}
 	mut ok := false
 	defer {
+		if tasks.cap > 0 {
+			unsafe { tasks.free() }
+		}
 		if !ok {
 			for i in 0 .. out_batches.len {
 				out_batches[i].destroy()
@@ -1075,12 +1647,19 @@ fn join_grace_spilled(mut ctx bctx.Context, left &columnar.Batch, right &columna
 			}
 		}
 	}
+
 	mut peak_mem := u64(0)
-	for p in 0 .. num_parts {
+	radix_partition_and_enqueue(mut ctx, left, right, ls, rs, left_kinds, right_kinds,
+		l_key_idx, r_key_idx, key_kinds, cfg, out_schema, sem, exec_cfg, 0, false, mut spill,
+		mut tasks, mut &peak_mem, mut out_batches)!
+
+	for tasks.len > 0 {
 		check_ctx_ready(&ctx)!
+		task := tasks[tasks.len - 1]
+		tasks.trim(tasks.len - 1)
 		mut lb := alloc_slot[columnar.Batch]()!
 		unsafe {
-			*lb = spill.read_batch(l_spill_ids[p], nan_col) or {
+			*lb = spill.read_batch(task.l_spill_id, .allow_nan) or {
 				free_slot(lb)
 				return err
 			}
@@ -1091,34 +1670,74 @@ fn join_grace_spilled(mut ctx bctx.Context, left &columnar.Batch, right &columna
 			return err
 		}
 		unsafe {
-			*rb = spill.read_batch(r_spill_ids[p], nan_col) or {
+			*rb = spill.read_batch(task.r_spill_id, .allow_nan) or {
 				lb.destroy()
 				free_slot(lb)
 				free_slot(rb)
 				return err
 			}
 		}
-		part_batches, pmem := join_single_partition(mut ctx, lb, rb, cfg, out_schema,
-			sem, exec_cfg) or {
-			lb.destroy()
-			rb.destroy()
-			free_slot(lb)
-			free_slot(rb)
-			return err
+		mut handled := false
+		if part_batches, pmem := join_single_partition(mut ctx, lb, rb, cfg, out_schema,
+			sem, exec_cfg)
+		{
+			if pmem > peak_mem {
+				peak_mem = pmem
+			}
+			for pb in part_batches {
+				append_batch_owned(mut out_batches, pb)
+			}
+			if part_batches.cap > 0 {
+				unsafe { (&array(&part_batches)).free() }
+			}
+			handled = true
+		} else {
+			if errors.code_of(err) != err_memory_budget_exceeded {
+				lb.destroy()
+				rb.destroy()
+				free_slot(lb)
+				free_slot(rb)
+				return err
+			}
+			errors.destroy_error(err)
+		}
+		if !handled {
+			rb_build_mem := rb.size_bytes() + u64(rb.row_count()) * 16 + 64
+			if rb_build_mem <= exec_cfg.memory_budget_bytes && lb.row_count() > 1 {
+				pmem := probe_chunked_left_against_right(mut ctx, lb, rb, left_kinds,
+					right_kinds, cfg, out_schema, sem, exec_cfg, mut out_batches) or {
+					lb.destroy()
+					rb.destroy()
+					free_slot(lb)
+					free_slot(rb)
+					return err
+				}
+				if pmem > peak_mem {
+					peak_mem = pmem
+				}
+			} else {
+				if task.depth >= radix_max_depth || rb.row_count() <= 1 {
+					lb.destroy()
+					rb.destroy()
+					free_slot(lb)
+					free_slot(rb)
+					return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'radix join partition exceeded depth or memory budget')
+				}
+				radix_partition_and_enqueue(mut ctx, lb, rb, ls, rs, left_kinds, right_kinds,
+					l_key_idx, r_key_idx, key_kinds, cfg, out_schema, sem, exec_cfg, task.depth + 1,
+					true, mut spill, mut tasks, mut &peak_mem, mut out_batches) or {
+					lb.destroy()
+					rb.destroy()
+					free_slot(lb)
+					free_slot(rb)
+					return err
+				}
+			}
 		}
 		lb.destroy()
 		rb.destroy()
 		free_slot(lb)
 		free_slot(rb)
-		if pmem > peak_mem {
-			peak_mem = pmem
-		}
-		for pb in part_batches {
-			append_batch_owned(mut out_batches, pb)
-		}
-		if part_batches.cap > 0 {
-			unsafe { (&array(&part_batches)).free() }
-		}
 	}
 	sb := spill.spilled_batches()
 	sbytes := spill.spilled_bytes()
@@ -1194,7 +1813,7 @@ fn exec_hash_join(mut ctx bctx.Context, left_batches []columnar.Batch, ls &schem
 		if exec_cfg.spill_policy == .forbid_spill {
 			return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'join build side exceeds memory budget')
 		}
-		out_batches, pmem, sb, sbytes := join_grace_spilled(mut ctx, left, right, cfg,
+		out_batches, pmem, sb, sbytes := join_radix_spilled(mut ctx, left, right, cfg,
 			out_schema, sem, exec_cfg)!
 		mut rows_out := u64(0)
 		for b in out_batches {
@@ -1216,7 +1835,7 @@ fn exec_hash_join(mut ctx bctx.Context, left_batches []columnar.Batch, ls &schem
 		if exec_cfg.spill_policy != .forbid_spill
 			&& errors.code_of(err) == err_memory_budget_exceeded {
 			errors.destroy_error(err)
-			spilled_batches, spmem, sb, sbytes := join_grace_spilled(mut ctx, left, right,
+			spilled_batches, spmem, sb, sbytes := join_radix_spilled(mut ctx, left, right,
 				cfg, out_schema, sem, exec_cfg)!
 			mut rows_out := u64(0)
 			for b in spilled_batches {
@@ -1298,7 +1917,7 @@ pub fn hash_join_batches(mut ctx bctx.Context, left &columnar.Batch, right &colu
 		if exec_cfg.spill_policy == .forbid_spill {
 			return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'join build side exceeds memory budget')
 		}
-		mut sp_batches, _, _, _ := join_grace_spilled(mut ctx, left, right, cfg, out_schema,
+		mut sp_batches, _, _, _ := join_radix_spilled(mut ctx, left, right, cfg, out_schema,
 			semantics, exec_cfg)!
 		defer {
 			for i in 0 .. sp_batches.len {
@@ -1315,7 +1934,7 @@ pub fn hash_join_batches(mut ctx bctx.Context, left &columnar.Batch, right &colu
 		if exec_cfg.spill_policy != .forbid_spill
 			&& errors.code_of(err) == err_memory_budget_exceeded {
 			errors.destroy_error(err)
-			mut sp_batches, _, _, _ := join_grace_spilled(mut ctx, left, right, cfg, out_schema,
+			mut sp_batches, _, _, _ := join_radix_spilled(mut ctx, left, right, cfg, out_schema,
 				semantics, exec_cfg)!
 			defer {
 				for i in 0 .. sp_batches.len {

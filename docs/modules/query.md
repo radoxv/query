@@ -11,7 +11,7 @@
 ## 1. Error Codes & Constants
 
 ```v
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 pub type RecordBatch = columnar.Batch
 
 pub const err_invalid_config         = 72001 // .invalid_input
@@ -165,10 +165,18 @@ Zero value `Scalar{}` has `ScalarKind.unset` and fails closed (`err_invalid_expr
 - **Word-granular filter bitmasks & Top-N (`filter_vec.v`, `exec.v`):**
   - `Filter` evaluates predicates over `[]u64` masks (`kernels.bits` + CTZ) with strict Kleene 3-valued `NULL` logic, short-circuiting, and exact first-error precedence; `Filter -> Project` materializes only projected columns and surviving rows.
   - `Sort -> Limit` with `OptimizerConfig.topn_pushdown: true` executes an `O(N log K)` / `O(K)` stable max-heap preserving global multi-batch tie-break order and full `.reject_nan` validation across key and non-key float columns.
+- **External k-way merge sort (`sort.v`, `exec.v`):**
+  - When input fits within `memory_budget_bytes`, `Sort` runs zero-spill in-memory stable merge sort.
+  - When `memory_budget_bytes` is exceeded and `spill_policy` permits spilling (`.spill_memory_codec` or `.spill_to_dir`), `Sort` streams non-blocking, limit-free child subplans (materializing blocking/limit children to preserve eager error semantics) into byte-bounded stably sorted CRC32C-framed runs, executes multi-pass tournament-tree k-way merges within `memory_budget_bytes` and `max_spill_bytes` (multi-pass merges keep old and new pass stores live concurrently, needing ~2x input frame headroom), and streams final sorted chunks lazily via `BatchCursor.next()` when `Sort` is the plan root (nested `Sort` materializes to its parent), with immediate temp-file cleanup and sticky `err_closed` on error/cancel. `.forbid_spill` fails closed with `err_memory_budget_exceeded` (`72014`).
 - **Aggregation (`aggregate.v`):**
   - Global empty aggregation (0 keys, 0 rows) emits 1 row (`COUNT(*)=0`,
     `COUNT=0`, `SUM/MIN/MAX/AVG/VARIANCE=NULL`). Keyed `group_by` on 0 rows
     emits 0 rows.
+  - Single bounded integer keys (`i32`, `i64`, `u64`) with unsigned span `<= 65536`
+    (computed overflow-safely across `min_i64..max_i64`) automatically use
+    direct-addressed `[]i32` indexing + flat `[]AggState` storage + dedicated
+    `NULL` slot accounted in `base.resources.Budget`, falling back seamlessly
+    to SipHash-2-4 `HashMap` on sparse domains or tight budgets.
   - `AggState`: `new_agg_state`, `update_i64`, `update_u64`, `update_f64`,
     `update_bool`, `update_string`, `update_null`, `merge(&other)`, `finalize()`,
     `count()`, `is_valid()`, `destroy()`.
@@ -176,7 +184,7 @@ Zero value `Scalar{}` has `ScalarKind.unset` and fails closed (`err_invalid_expr
     checked at `finalize()`, making `merge` exact and associative even around
     `max_i64`. `AVG` and `VARIANCE_*` delegate to `kernels.stats.Moments`
     (singleton `variance_sample == NULL`, `variance_pop == 0.0`).
-- **Hash join (`join.v`):** `hash_join_batches(mut ctx, &left, &right, cfg, semantics, exec_cfg) !columnar.Batch` supports all 6 `JoinKind`s and both `NullMatchPolicy` modes with SipHash-2-4 and single-level (4-partition) Grace hash spill (`Aggregate` and `Sort` operate within `memory_budget_bytes`, failing closed with `err_memory_budget_exceeded` if exceeded). In `0.1.0`, `Plan.execute` eagerly evaluates operators into bounded output chunks (`<= cfg.batch_size`) served via `BatchCursor.next`.
+- **Hash join (`join.v`):** `hash_join_batches(mut ctx, &left, &right, cfg, semantics, exec_cfg) !columnar.Batch` supports all 6 `JoinKind`s and both `NullMatchPolicy` modes with SipHash-2-4, an L2-compact register-blocked probe-side Bloom filter with adaptive selectivity auto-disable (`> 45%` pass rate), and adaptive multi-pass radix spill partitioning (`4..64` partitions/pass, 2-pass histogram scatter, direct unmatched/empty handling, zero-copy probe chunking across all 6 `JoinKind`s, and bounded depth `<= 6` heavy-hitter termination failing closed with `err_memory_budget_exceeded`).
 - **Spill (`spill.v`):** `new_spill_store(policy, dir, max_bytes) !SpillStore`, `SpillStore.close() !` (retains failed paths for retry and returns `err_io_failed` on unlink failure), `SpillStore.destroy()` (idempotent leak-free final teardown), `encode_batch_frame`, `decode_batch_frame` (verifies CRC32C, exact full-frame consumption, and inner bounds before allocating).
 - **`flow` bridge (`flow_bridge.v`):**
   - `new_channel_batch_source(ch &flow.Channel[columnar.Batch]) !ChannelBatchSource` (clones handle into address-stable heap state; `as_source_ref() !flow.SourceRef[columnar.Batch]`, `destroy()`).

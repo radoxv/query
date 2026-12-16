@@ -6,7 +6,7 @@ contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 approved contracts. `.drift/config.toml` and all 3 contracts require explicit
 owner approval (`drift approve`) before release; agents never self-approve.
 
-## Contract Plan (4 Contracts / 38 Cases)
+## Contract Plan (4 Contracts / 43 Cases)
 
 All 4 contracts use the typed `query-api@1` profile
 (`.drift/profiles/query-api@1.toml`), where:
@@ -17,21 +17,21 @@ All 4 contracts use the typed `query-api@1` profile
   — never fragile diagnostic prose;
 - `query-plan` tests exercise ONLY `query.v`, `expr.v`, `plan.v`, `optimizer.v`,
   and `query.columnar` (pure `eval_expr` + `Plan` + `Optimizer`), `query-exec`
-  tests exercise end-to-end execution across `exec.v`, `filter_vec.v`, `pull.v`,
-  `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, and `adapter.v`, and
-  `query-arrowstream` tests exercise the Apache Arrow C Stream Interface in
+  tests exercise end-to-end execution across `exec.v`, `sort.v`, `filter_vec.v`,
+  `pull.v`, `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, and `adapter.v`,
+  and `query-arrowstream` tests exercise the Apache Arrow C Stream Interface in
   `arrowstream/`.
 
 | Contract file | Surface | Code binding | Cases |
 |---|---|---|---:|
-| `.drift/contracts/query-columnar.toml` | `query.columnar` | `columnar/*.v`, `columnar/*.h` | 11 |
+| `.drift/contracts/query-columnar.toml` | `query.columnar` | `columnar/*.v`, `columnar/*.h` | 12 |
 | `.drift/contracts/query-plan.toml` | `query.plan` | `query.v`, `expr.v`, `plan.v`, `optimizer.v`, `query_plan_test.v`, `query_plan_laws_test.v` | 11 |
-| `.drift/contracts/query-exec.toml` | `query.exec` | `exec.v`, `filter_vec.v`, `pull.v`, `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, `adapter.v`, `query_exec_test.v`, `query_exec_laws_test.v`, `query_pull_test.v` | 13 |
+| `.drift/contracts/query-exec.toml` | `query.exec` | `exec.v`, `sort.v`, `filter_vec.v`, `pull.v`, `aggregate.v`, `join.v`, `spill.v`, `flow_bridge.v`, `adapter.v`, `query_exec_test.v`, `query_exec_laws_test.v`, `query_pull_test.v` | 17 |
 | `.drift/contracts/query-arrowstream.toml` | `query.arrowstream` | `arrowstream/*.v`, `arrowstream/*.h` | 3 |
 
-## Case Scenario & Slot Mapping Registry (38 Cases)
+## Case Scenario & Slot Mapping Registry (43 Cases)
 
-### `query-columnar` (10 cases)
+### `query-columnar` (12 cases)
 
 - **`batch-equal-length-typed-and-slice-survival`:** build 2-column `(id:1 i64, temp:2 f32)` batch from `when.samples = [10, 20, 30]`; `slice(1, 2)` and `project(['temp', 'id'])` (verifying derived sequential field IDs `text_output = "temp:1,id:2"`), destroy original `Batch`, then read sliced `id` values `items = [20, 30]` (`int_output = 3`, `bool_output = true` slice survived parent destroy); ragged `finish()` fails `int_secondary = 72105` (`err_length_mismatch`); wrong-type `column[i32]('temp')` fails `int_tertiary = 72104` (`err_type_mismatch`).
 - **`column-null-zero-nan-bool-bytes`:** build `Column[f64]` under `.allow_nan` with `[0.0, NaN, NULL]` (`int_output = 3`, `int_secondary = 1`, `bool_output = (!is_null(0) && !is_null(1) && is_null(2) && is_nan(value(1)!))`); under `.reject_nan`, appending `NaN` fails `int_tertiary = 72106`; also verify bit-packed `BoolColumn` (`[false, true, NULL]` encoded `items = [0, 1, 2]`) and immutable `BytesColumn` (`memory.View[u8]`, `bool_secondary = true`).
@@ -44,8 +44,9 @@ All 4 contracts use the typed `query-api@1` profile
 - **`batch-budget-rollback-and-single-lease-lifecycle`:** `BatchBuilder` against tight `base.resources.Budget` (`when.int_limit = 32` bytes) fails `error_code = "72109"` (`limit_exceeded`) leaving `int_output = budget.used() (0)`; second larger budget verifies `finish -> slice -> project -> export` charges once (`bool_output = true`) and returns `int_secondary = budget.used() (0)` only after the last owner is destroyed.
 - **`columnar-unset-policy-and-zero-value-rejected`:** `BatchConfig` with `nan_policy: .unset` fails `error_code = "72101"` (`invalid_input`), and zero-value `Batch{}.column[i64]("x")` fails `int_output = 72102`.
 - **`arrow-field-id-metadata-preserve-swapped-and-stripped`:** export sliced `(alpha:10, beta:42)` batch with NULLs and swap Arrow child order; `.preserve_required` restores canonical `text_output = "alpha:10,beta:42"` (`int_output = 10`, `int_secondary = 42`, `bool_output = true`); stripped child metadata fails `int_tertiary = 72112` keeping export live (`bool_secondary = true`).
+- **`dictionary-coded-predicates-compact-and-remap`:** evaluate `filter_range('b', 'c', true, true)` (`items = [2, 3, 4]`, NULL excluded), `filter_cmp(.ne, 'b')` (NULL excluded), `compact_codes`, and `merge_string_dictionaries` (`int_output = 7`, `bool_output = true`); `.unset` `DictCmpOp` fails `int_secondary = 72101`, unmapped `apply_remap` fails `int_tertiary = 72111` (`bool_secondary = true`).
 
-### `query-plan` (10 cases)
+### `query-plan` (11 cases)
 
 - **`expr-kleene-three-valued-null-logic`:** evaluate `AND` (9 combos), `OR` (9 combos), `NOT` (3 inputs), and `NULL = NULL` (1 check) via `eval_expr` over `{false=0, true=1, NULL=2}` -> `int_output = 22` and exact 22-element encoded vector `items = [0,0,0, 0,1,2, 0,2,2, 0,1,2, 1,1,1, 2,1,2, 1,0,2, 2]`.
 - **`expr-nan-policies-and-checked-overflow`:** evaluate `NaN == NaN` via `eval_expr` under `.ieee_754` (`bool_output = false`), `.total_order_nan_greatest` (`bool_secondary = true`), `.reject_nan` (`int_output = 72010`); evaluate `max_i64 + 1` (`int_secondary = 72008`), `10 / 0` (`int_tertiary = 72009`).
@@ -59,7 +60,7 @@ All 4 contracts use the typed `query-api@1` profile
 - **`plan-unset-policy-and-zero-value-rejected`:** `optimize` with `OptimizerMode.unset` fails `error_code = "72001"` (`invalid_input`); zero-value `Plan{}.explain()` fails `int_output = 72002`.
 - **`optimizer-topn-pushdown-and-streaming-plan-classification`:** `scan_schema` starts streaming (`bool_output = true`, turns false after `sort`), `topn_pushdown: true` reports `int_output = 1` (`int_tertiary = 0` when disabled) while keeping `explain()` identical (`bool_secondary = true`), and `err_blocking_plan` is `int_secondary = 72021`.
 
-### `query-exec` (10 cases)
+### `query-exec` (17 cases)
 
 - **`cursor-bounded-batches-eos-closed-sort-limit`:** execute scan of 7 rows `when.samples = [30, 10, 50, 20, 40, 60, 70]` with `batch_size = when.int_limit (3)` -> `items = [3, 3, 1]` (`int_output = 3`), clean EOS `bool_output = true`, calling `close()` then `next()` fails `int_secondary = 72017` (`err_closed`); also execute `sort(desc, nulls_first) -> limit(offset: 2, count: 3)` over `[30, NULL, 10, 50, 20, 40, NULL]` -> `text_output = "50,40,30"` (`bool_secondary = true` nulls placed first).
 - **`exec-cooperative-context-cancel-and-deadline`:** canceled `base.context.Context` fails `error_code = "72011"` (`canceled`); expired deadline context fails `int_output = 72012` (`err_deadline_exceeded`); zero-value uninitialized context fails `int_secondary = 72013` (`err_invalid_context`).
@@ -74,6 +75,10 @@ All 4 contracts use the typed `query-api@1` profile
 - **`pull-cursor-lazy-limit-zero-blocking-and-close-once`:** 1000×256 source + `LIMIT 5` performs `int_output = 1` pull and 1 close (`items = [0, 1, 2, 3, 4]`, `bool_output = true`); `LIMIT 0` performs `int_secondary = 0` pulls and 1 close (`bool_secondary = true`); blocking `Sort` fails `int_tertiary = 72021` with 0 pulls.
 - **`filter-bitmask-three-valued-null-and-error-precedence`:** 9-row Kleene table for `NOT(a AND b)` with late-materialized `Filter -> Project` yields `items = [0, 1, 2, 3, 6]` (`int_output = 5`, `bool_output = true` matching scalar `eval_expr`); `FALSE AND (10/0 > 0)` short-circuits cleanly (`bool_secondary = true`); row-0 errors precede row-1 errors (`int_secondary = 72009`, reversed `int_tertiary = 72008`).
 - **`topn-stable-heap-multi-batch-and-reject-nan`:** multi-batch `Sort -> Limit(offset=1, count=5)` with `topn_pushdown: true` matches full sort bit-for-bit including global tie-break stability (`items = [2, 4, 6, 9, 0]`, `int_output = 5`, `bool_output = true`), succeeds under tight budget where full sort fails `int_secondary = 72014`, and rejects excluded non-key `NaN` under `LIMIT 0` with `int_tertiary = 72010` (`bool_secondary = true`).
+- **`external-kway-merge-sort-stable-and-cleanup`:** 600-row multi-pass external k-way merge sort under `when.int_limit (2048)` bytes via `.spill_to_dir` matches in-memory stable sort row-for-row with `peak_memory_bytes <= 2048` (`int_output = 600`, `bool_output = true`), unlinks all temporary files (`bool_secondary = true`), while `.forbid_spill` fails `int_secondary = 72014` and tight `max_spill_bytes` fails `int_tertiary = 72007`.
+- **`direct-addressed-integer-aggregate-parity`:** direct-addressed `i64` aggregation near `min_i64` with `NULL` group preserves exact 128-bit `SUM` (`int_output = 4`, `int_tertiary = 300`, `bool_output = true`); full-range `min_i64..max_i64` falls back to HashMap without signed overflow (`int_secondary = 3`, `bool_secondary = true`).
+- **`bloom-probe-join-all-kinds-multiset-parity`:** Bloom-filtered probe join over `when.int_limit (128)` build rows with duplicates and NULLs matches an independent brute-force row-multiset oracle across all 12 `(JoinKind, NullMatchPolicy)` combinations (`int_output = 12`, `bool_output = true`) and preserves exact `left_semi + left_anti == left.row_count()` partition invariant (`bool_secondary = true`).
+- **`adaptive-radix-spill-join-skew-and-heavy-hitter`:** skewed multi-pass adaptive radix spill join under `when.int_limit (2048)` bytes matches in-memory row multisets across all 12 `(JoinKind, NullMatchPolicy)` combinations (`int_output = 12`, `bool_output = true`); un-splittable heavy-hitter key fails closed with `int_secondary = 72014` and leaves 0 residual temp files (`bool_secondary = true`).
 
 ### `query-arrowstream` (3 cases)
 

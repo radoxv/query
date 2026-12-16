@@ -74,6 +74,18 @@ pub enum ArrowFieldIdPolicy {
 	preserve_required
 }
 
+// DictCmpOp selects comparison predicate semantics for dictionary-coded execution.
+// Zero value .unset fails closed.
+pub enum DictCmpOp {
+	unset
+	eq
+	ne
+	lt
+	le
+	gt
+	ge
+}
+
 // TextSlice is a read-only, non-owning, length-bounded UTF-8 slice view into a finalized
 // StringColumn or Batch. It is NOT NUL-terminated and must never be passed as a C-string
 // or freed; copy_into() / clone_string() create independent NUL-terminated copies.
