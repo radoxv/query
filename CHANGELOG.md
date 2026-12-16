@@ -4,6 +4,73 @@ All notable changes to `radoxv/query` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+### Added
+
+- **External run-generation and multi-pass k-way merge sort (`sort.v`, `exec.v`, `pull.v`):**
+  when `ExecConfig.spill_policy` permits spilling (`.spill_memory_codec` or
+  `.spill_to_dir`) and sort working memory exceeds `memory_budget_bytes`, `Sort`
+  streams input batches from non-blocking, limit-free child subplans (falling
+  back to materialized input when a child is blocking or contains `LIMIT` to
+  preserve eager error semantics), generates byte-bounded stably sorted
+  CRC32C-framed runs into `SpillStore`, executes multi-pass power-of-2
+  tournament-tree k-way merges within `memory_budget_bytes` and
+  `max_spill_bytes` (note: multi-pass merges keep old and new pass stores
+  concurrently live for the duration of a pass, requiring ~2x input frame size
+  in `max_spill_bytes`), and streams final sorted output batches lazily through
+  `BatchCursor.next()` when `Sort` is the plan root (nested `Sort` materializes
+  to its parent operator), with immediate temp-file cleanup and sticky
+  `err_closed` on EOS, early `close()`, error, or mid-stream cancellation.
+  Preserves `.forbid_spill` (`72014`), `max_spill_bytes` (`72007`), full
+  `.reject_nan` non-key float validation (`72010`), and global sort stability.
+- **Direct-addressed integer aggregation (`aggregate.v`):** automatically selects
+  a direct-indexed `[]i32` slot table with flat `[]AggState` storage and a
+  dedicated `NULL` group slot for single bounded integer group keys (`i32`,
+  `i64`, `u64`), computing unsigned order-preserving spans without signed
+  `i64` overflow (`min_i64..max_i64`), accounting table and state memory in
+  `base.resources.Budget`, preserving parity with existing `AggState`
+  (`128-bit` `i64`/`u64` `SUM`/`AVG`, Welford `i32`/`f32`/`f64`, `VARIANCE_*`,
+  `overflow_policy`, `nan_policy`, and first-encounter group order), and
+  automatically falling back to SipHash `HashMap` on sparse spans or tight
+  budgets so direct addressing never fails a query that `HashMap` can execute.
+- **Probe-side Bloom filter pushdown (`join.v`):** builds a compact 64-bit
+  register-blocked Bloom filter (`k = 3` bits per word, capped at `2^19` words,
+  indexed from mixed upper hash bits) over build-side SipHash-2-4 hashes with
+  runtime selectivity sampling (auto-bypassing above 45% pass rate), automatic
+  no-Bloom retry on borderline budgets, and a zero-allocation single-integer-key
+  fast path, preserving identical row multisets across all 6 `JoinKind`s and
+  both `NullMatchPolicy` modes.
+- **Adaptive multi-pass radix spill partitioning (`join.v`):** replaces fixed
+  4-partition Grace hash join with 2-pass histogram-counting adaptive radix
+  partitioning (`4..64` partitions per pass with depth-salted SipHash seeds),
+  direct budget-bounded unmatched/empty-partition emission without wasted spill
+  I/O, zero-copy probe chunking across all 6 `JoinKind`s when build sides fit in
+  budget, incidental collision retry across depth salts vs immediate detection
+  of true identical heavy-hitter keys, and bounded-depth (`max_depth = 6`)
+  fail-closed termination (`72014`). Note: concatenated join inputs remain
+  resident during initial partitioning.
+- **Dictionary-coded predicate, compaction, and remap execution (`columnar/columnar.v`, `columnar/dictionary.v`):**
+  adds `DictCmpOp` (fail-closed `.unset`), vocabulary-bound `DictRemap` (`len`,
+  `is_valid`, `map_code() !(i32, bool)`, idempotent `destroy`, rejecting
+  mismatched source/target vocabularies or cross-type remaps with `72111`),
+  zero-decode `filter_cmp`, `filter_range`, `filter_in`, `compact_codes`,
+  `apply_remap`, `build_string_dict_remap`, `merge_string_dictionaries`,
+  `build_i64_dict_remap`, and `merge_i64_dictionaries` with exact parity
+  against `decode()`, UTF-8 validation, and SQL/Kleene `NULL` semantics.
+- **Contracts & verification:** expands DRIFT contracts to 4 contracts / 43
+  cases (`query-exec` +4 cases, `query-columnar` +1 case; pending owner
+  re-approval on the 2 amended contracts) and adds differential oracle suites
+  passing GC, `-gc none` ASan/LSan/UBSan, TSan, `vlint` (72 rules), and
+  `ext-probe`.
+
+### Changed
+
+- **Per-batch column view caching (`aggregate.v`, `join.v`, `sort.v`):** resolves
+  typed column views once per batch across `concat_batches_with_schema`,
+  aggregation, join key encoding/output materialization, and sort run
+  generation, eliminating quadratic validity-bitmap rescans on sliced chunks.
+
 ## 0.2.0
 
 ### Added

@@ -2034,3 +2034,460 @@ fn test_compact_mask_and_validity_word_on_sliced_batch() ! {
 	}
 	assert exp_nn.is_valid()
 }
+
+fn test_ac56_dictionary_predicates_compact_remap_oracle() ! {
+	// 1) StringDictionary: NULL, empty string "", UTF-8 multibyte, duplicates, all 6 DictCmpOps, range, in-set (<=8 & >8), compact, remap, merge.
+	raw_vals := ['', 'alpha', 'beta', 'gamma', 'alpha', 'café', 'delta', 'beta', 'epsilon', 'zeta',
+		'eta', 'theta', 'iota', 'kappa', 'lambda', 'mu']
+	defer {
+		unsafe { (&array(&raw_vals)).free() }
+	}
+	n := 80
+	mut sc := own_slot[StringColumn]()
+	unsafe {
+		*sc = new_string_column(ColumnConfig{
+			max_rows:       n
+			max_data_bytes: 4096
+			nan_policy:     .allow_nan
+			nullable:       true
+		})!
+	}
+	defer {
+		sc.destroy()
+		drop_slot(sc)
+	}
+	for r := 0; r < n; r++ {
+		if r % 7 == 0 {
+			sc.append_null()!
+		} else {
+			sc.append(raw_vals[r % raw_vals.len])!
+		}
+	}
+	dcfg := DictConfig{
+		max_entries:    64
+		max_rows:       n * 2
+		max_dict_bytes: 4096
+		seed:           hash.HashSeed{ k0: 13, k1: 29 }
+	}
+	mut sd := own_slot[StringDictionary]()
+	unsafe {
+		*sd = encode_string_column(sc.as_view()!, dcfg)!
+	}
+	defer {
+		sd.destroy()
+		drop_slot(sd)
+	}
+	mut dec := sd.decode()!
+	defer {
+		dec.destroy()
+	}
+
+	// Verify all 6 DictCmpOps against decode() oracle (including empty string & NULL exclusion on .ne).
+	ops := [DictCmpOp.eq, .ne, .lt, .le, .gt, .ge]
+	targets := ['', 'beta', 'café', 'nonexistent']
+	defer {
+		unsafe {
+			ops.free()
+			(&array(&targets)).free()
+		}
+	}
+	for op in ops {
+		for tgt in targets {
+			mut sel := sd.filter_cmp(op, tgt)!
+			mut exp := []int{cap: n}
+			defer {
+				unsafe { exp.free() }
+				sel.destroy()
+			}
+			for r := 0; r < n; r++ {
+				ts, valid := dec.at(r)!
+				if !valid {
+					continue
+				}
+				cmp := raw_bytes_compare_str(ts.ptr, ts.byte_len, tgt)
+				if eval_cmp_result(cmp, op) {
+					exp << r
+				}
+			}
+			assert sel.len() == exp.len
+			for i := 0; i < exp.len; i++ {
+				assert sel.at(i)! == exp[i]
+			}
+		}
+	}
+
+	// Verify filter_range across all 4 endpoint combinations.
+	for li := 0; li < 2; li++ {
+		lo_inc := li == 1
+		for hi := 0; hi < 2; hi++ {
+			hi_inc := hi == 1
+			mut sel := sd.filter_range('beta', 'epsilon', lo_inc, hi_inc)!
+			mut exp := []int{cap: n}
+			defer {
+				unsafe { exp.free() }
+				sel.destroy()
+			}
+			for r := 0; r < n; r++ {
+				ts, valid := dec.at(r)!
+				if !valid {
+					continue
+				}
+				c_lo := raw_bytes_compare_str(ts.ptr, ts.byte_len, 'beta')
+				c_hi := raw_bytes_compare_str(ts.ptr, ts.byte_len, 'epsilon')
+				lo_ok := if lo_inc { c_lo >= 0 } else { c_lo > 0 }
+				hi_ok := if hi_inc { c_hi <= 0 } else { c_hi < 0 }
+				if lo_ok && hi_ok {
+					exp << r
+				}
+			}
+			assert sel.len() == exp.len
+			for i := 0; i < exp.len; i++ {
+				assert sel.at(i)! == exp[i]
+			}
+		}
+	}
+
+	// Verify filter_in for both linear (<=8) and hash-set (>8) paths.
+	in_small := ['', 'café', 'missing']
+	in_large := ['alpha', 'beta', 'delta', 'eta', 'iota', 'kappa', 'mu', 'zeta', 'café', 'missing1',
+		'missing2']
+	defer {
+		unsafe {
+			(&array(&in_small)).free()
+			(&array(&in_large)).free()
+		}
+	}
+	for pass := 0; pass < 2; pass++ {
+		tlist := if pass == 0 { in_small } else { in_large }
+		mut sel := sd.filter_in(tlist)!
+		mut exp := []int{cap: n}
+		defer {
+			unsafe { exp.free() }
+			sel.destroy()
+		}
+		for r := 0; r < n; r++ {
+			ts, valid := dec.at(r)!
+			if !valid {
+				continue
+			}
+			mut hit := false
+			for t in tlist {
+				if ts.equals_str(t) {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				exp << r
+			}
+		}
+		assert sel.len() == exp.len
+		for i := 0; i < exp.len; i++ {
+			assert sel.at(i)! == exp[i]
+		}
+	}
+
+	// Verify compact_codes parity with decode().
+	mut eq_sel := own_slot[Selection]()
+	unsafe {
+		*eq_sel = sd.filter_cmp(.le, 'delta')!
+	}
+	defer {
+		eq_sel.destroy()
+		drop_slot(eq_sel)
+	}
+	mut compacted := sd.compact_codes(eq_sel)!
+	defer {
+		compacted.destroy()
+	}
+	mut comp_dec := compacted.decode()!
+	defer {
+		comp_dec.destroy()
+	}
+	assert comp_dec.len() == eq_sel.len()
+	for i := 0; i < eq_sel.len(); i++ {
+		r := eq_sel.at(i)!
+		t1, ok1 := comp_dec.at(i)!
+		t2, ok2 := dec.at(r)!
+		assert ok1 == ok2 && (!ok1 || t1.equals(t2))
+	}
+
+	// Verify build_string_dict_remap + apply_remap + merge_string_dictionaries (including duplicate vocab in from_parts).
+	dv1 := ['b', 'a', 'b']
+	c1 := [i32(0), 2, 1, 0]
+	dv2 := ['a', 'c', 'b']
+	c2 := [i32(1), 0, 2]
+	defer {
+		unsafe {
+			(&array(&dv1)).free()
+			c1.free()
+			(&array(&dv2)).free()
+			c2.free()
+		}
+	}
+	mut vm1 := bitset.new_bit_set(4)!
+	defer {
+		vm1.destroy()
+	}
+	vm1.set(0)!
+	vm1.set(2)!
+	vm1.set(3)!
+	mut d1 := string_dict_from_parts(dv1, c1, &vm1, dcfg)!
+	defer {
+		d1.destroy()
+	}
+	mut d2 := string_dict_from_parts(dv2, c2, unsafe { nil }, dcfg)!
+	defer {
+		d2.destroy()
+	}
+	mut merged := merge_string_dictionaries(&d1, &d2, dcfg)!
+	defer {
+		merged.destroy()
+	}
+	assert merged.len() == 7
+	assert merged.dict_len() == 3
+	mut mdec := merged.decode()!
+	defer {
+		mdec.destroy()
+	}
+	mut d1_dec := d1.decode()!
+	mut d2_dec := d2.decode()!
+	defer {
+		d1_dec.destroy()
+		d2_dec.destroy()
+	}
+	for r := 0; r < 4; r++ {
+		t1, ok1 := mdec.at(r)!
+		t2, ok2 := d1_dec.at(r)!
+		assert ok1 == ok2 && (!ok1 || t1.equals(t2))
+	}
+	for r := 0; r < 3; r++ {
+		t1, ok1 := mdec.at(4 + r)!
+		t2, ok2 := d2_dec.at(r)!
+		assert ok1 == ok2 && (!ok1 || t1.equals(t2))
+	}
+
+	mut rmap := build_string_dict_remap(&d1, &d2, dcfg.seed)!
+	defer {
+		rmap.destroy()
+	}
+	assert rmap.is_valid() && rmap.len() == 3
+	mut remapped := d1.apply_remap(&d2, &rmap)!
+	defer {
+		remapped.destroy()
+	}
+	mut rdec := remapped.decode()!
+	defer {
+		rdec.destroy()
+	}
+	for r := 0; r < 4; r++ {
+		t1, ok1 := rdec.at(r)!
+		t2, ok2 := d1_dec.at(r)!
+		assert ok1 == ok2 && (!ok1 || t1.equals(t2))
+	}
+	// Unmapped entry ('c' in d2 not present in d1) fails closed on apply_remap.
+	mut rmap_partial := build_string_dict_remap(&d2, &d1, dcfg.seed)!
+	defer {
+		rmap_partial.destroy()
+	}
+	_, mapped_c := rmap_partial.map_code(1)!
+	assert !mapped_c
+	mc_a, mapped_a := rmap_partial.map_code(0)!
+	assert mapped_a && mc_a == 1
+	if mut bad_rm := d2.apply_remap(&d1, &rmap_partial) {
+		bad_rm.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_dictionary
+		errors.destroy_error(err)
+	}
+	rmap_partial.destroy()
+	rmap_partial.destroy() // idempotent
+
+	// Negative checks: .unset op, invalid UTF-8 target, uninitialized dictionary.
+	if mut bad_op := sd.filter_cmp(.unset, 'a') {
+		bad_op.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	bad_utf8_bytes := [u8(0xff), 0xfe]
+	defer {
+		unsafe { bad_utf8_bytes.free() }
+	}
+	bad_utf8 := unsafe { tos(&bad_utf8_bytes[0], 2) }
+	if mut bad_u := sd.filter_cmp(.eq, bad_utf8) {
+		bad_u.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_utf8
+		errors.destroy_error(err)
+	}
+	empty_sd := StringDictionary{}
+	if mut bad_init := empty_sd.filter_cmp(.eq, 'a') {
+		bad_init.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	// 2) IntDictionary: extreme i64s, NULLs, all 6 DictCmpOps, range, in-set, compact, remap, merge.
+	mut ic := own_slot[Column[i64]]()
+	unsafe {
+		*ic = new_column[i64](ColumnConfig{
+			max_rows:   60
+			nan_policy: .allow_nan
+			nullable:   true
+		})!
+	}
+	defer {
+		ic.destroy()
+		drop_slot(ic)
+	}
+	ivals := [min_i64, -100, -1, 0, 1, 42, 100, max_i64, 7, 8, 9, 10]
+	defer {
+		unsafe { ivals.free() }
+	}
+	for r := 0; r < 60; r++ {
+		if r % 6 == 0 {
+			ic.append_null()!
+		} else {
+			ic.append(ivals[r % ivals.len])!
+		}
+	}
+	mut idict := encode_i64_column(ic.as_view()!, dcfg)!
+	defer {
+		idict.destroy()
+	}
+	mut idec := idict.decode()!
+	defer {
+		idec.destroy()
+	}
+	itargets := [min_i64, 0, 42, max_i64]
+	defer {
+		unsafe { itargets.free() }
+	}
+	for op in ops {
+		for tgt in itargets {
+			mut sel := idict.filter_cmp(op, tgt)!
+			mut exp := []int{cap: 60}
+			defer {
+				unsafe { exp.free() }
+				sel.destroy()
+			}
+			for r := 0; r < 60; r++ {
+				v, valid := idec.at(r)!
+				if !valid {
+					continue
+				}
+				cmp := if v < tgt {
+					-1
+				} else if v > tgt {
+					1
+				} else {
+					0
+				}
+				if eval_cmp_result(cmp, op) {
+					exp << r
+				}
+			}
+			assert sel.len() == exp.len
+			for i := 0; i < exp.len; i++ {
+				assert sel.at(i)! == exp[i]
+			}
+		}
+	}
+	mut isel_r := own_slot[Selection]()
+	unsafe {
+		*isel_r = idict.filter_range(-1, 42, true, false)!
+	}
+	defer {
+		isel_r.destroy()
+		drop_slot(isel_r)
+	}
+	mut icomp := idict.compact_codes(isel_r)!
+	defer {
+		icomp.destroy()
+	}
+	mut icomp_dec := icomp.decode()!
+	defer {
+		icomp_dec.destroy()
+	}
+	assert icomp_dec.len() == isel_r.len()
+	for i := 0; i < isel_r.len(); i++ {
+		v1, ok1 := icomp_dec.at(i)!
+		v2, ok2 := idec.at(isel_r.at(i)!)!
+		assert ok1 && ok2 && v1 == v2 && v1 >= -1 && v1 < 42
+	}
+	in_i_large := [min_i64, 0, 1, 7, 8, 9, 10, 42, 100, 9999]
+	defer {
+		unsafe { in_i_large.free() }
+	}
+	mut isel_in := idict.filter_in(in_i_large)!
+	defer {
+		isel_in.destroy()
+	}
+	assert isel_in.len() > 0
+	mut imerged := merge_i64_dictionaries(&idict, &icomp, dcfg)!
+	defer {
+		imerged.destroy()
+	}
+	assert imerged.len() == idict.len() + icomp.len()
+	mut irmap := build_i64_dict_remap(&icomp, &imerged, dcfg.seed)!
+	defer {
+		irmap.destroy()
+	}
+	mut iremapped := icomp.apply_remap(&imerged, &irmap)!
+	defer {
+		iremapped.destroy()
+	}
+	mut irem_dec := iremapped.decode()!
+	defer {
+		irem_dec.destroy()
+	}
+	assert irem_dec.len() == icomp_dec.len()
+	for i := 0; i < icomp_dec.len(); i++ {
+		v1, ok1 := irem_dec.at(i)!
+		v2, ok2 := icomp_dec.at(i)!
+		assert ok1 == ok2 && v1 == v2
+	}
+
+	// Verify vocabulary-bound DictRemap rejects swapped target vocabularies and cross-type remaps with 72111.
+	va_ab := ['a', 'b']
+	va_ba := ['b', 'a']
+	vc_ab := [i32(0), 1]
+	defer {
+		unsafe {
+			(&array(&va_ab)).free()
+			(&array(&va_ba)).free()
+			vc_ab.free()
+		}
+	}
+	mut d_ab := string_dict_from_parts(va_ab, vc_ab, unsafe { nil }, dcfg)!
+	mut d_ba := string_dict_from_parts(va_ba, vc_ab, unsafe { nil }, dcfg)!
+	defer {
+		d_ab.destroy()
+		d_ba.destroy()
+	}
+	mut rm_id := build_string_dict_remap(&d_ab, &d_ab, dcfg.seed)!
+	defer {
+		rm_id.destroy()
+	}
+	if mut bad_swap := d_ab.apply_remap(&d_ba, &rm_id) {
+		bad_swap.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_dictionary
+		errors.destroy_error(err)
+	}
+	// Cross-type: integer DictRemap applied to StringDictionary fails closed with 72111.
+	if mut bad_kind := d_ab.apply_remap(&d_ab, &irmap) {
+		bad_kind.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_dictionary
+		errors.destroy_error(err)
+	}
+}

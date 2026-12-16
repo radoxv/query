@@ -853,15 +853,53 @@ fn buf_push_u64_le(mut dst []u8, v u64) {
 	dst << u8(v >> 56)
 }
 
-fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []schema.FieldKind, row int, nan_pol NaNComparePolicy, mut key_buf []u8) ! {
+const direct_agg_max_span = u64(65536)
+
+struct AggColView {
+mut:
+	kind     schema.FieldKind
+	is_empty bool
+	col_bool columnar.BoolColumnView
+	col_i32  columnar.ColumnView[i32]
+	col_i64  columnar.ColumnView[i64]
+	col_u64  columnar.ColumnView[u64]
+	col_f32  columnar.ColumnView[f32]
+	col_f64  columnar.ColumnView[f64]
+	col_str  columnar.StringColumnView
+}
+
+fn resolve_agg_col_view(batch &columnar.Batch, col_idx int, kind schema.FieldKind) !AggColView {
+	if col_idx < 0 || kind == .unset {
+		return AggColView{
+			kind:     kind
+			is_empty: true
+		}
+	}
+	mut v := AggColView{
+		kind: kind
+	}
+	match kind {
+		.bool_t { v.col_bool = batch.bool_column_at(col_idx)! }
+		.i32_t { v.col_i32 = batch.column_at[i32](col_idx)! }
+		.i64_t { v.col_i64 = batch.column_at[i64](col_idx)! }
+		.u64_t { v.col_u64 = batch.column_at[u64](col_idx)! }
+		.f32_t { v.col_f32 = batch.column_at[f32](col_idx)! }
+		.f64_t { v.col_f64 = batch.column_at[f64](col_idx)! }
+		.string_t { v.col_str = batch.string_column_at(col_idx)! }
+		else {
+			return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported aggregate column kind')
+		}
+	}
+	return v
+}
+
+fn encode_group_key_views_row(key_views []AggColView, row int, nan_pol NaNComparePolicy, mut key_buf []u8) ! {
 	key_buf.clear()
-	for ki in 0 .. key_indices.len {
-		col_idx := key_indices[ki]
-		kind := key_kinds[ki]
-		match kind {
+	for ki in 0 .. key_views.len {
+		kv := &key_views[ki]
+		match kv.kind {
 			.bool_t {
-				bv := batch.bool_column_at(col_idx)!
-				v, valid := bv.at(row)!
+				v, valid := kv.col_bool.at(row)!
 				ensure_u8_buf_cap(mut key_buf, 2)
 				if !valid {
 					key_buf << u8(0)
@@ -871,8 +909,7 @@ fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 				}
 			}
 			.i32_t {
-				cv := batch.column_at[i32](col_idx)!
-				v, valid := cv.at(row)!
+				v, valid := kv.col_i32.at(row)!
 				ensure_u8_buf_cap(mut key_buf, 5)
 				if !valid {
 					key_buf << u8(0)
@@ -882,8 +919,7 @@ fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 				}
 			}
 			.i64_t {
-				cv := batch.column_at[i64](col_idx)!
-				v, valid := cv.at(row)!
+				v, valid := kv.col_i64.at(row)!
 				ensure_u8_buf_cap(mut key_buf, 9)
 				if !valid {
 					key_buf << u8(0)
@@ -893,8 +929,7 @@ fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 				}
 			}
 			.u64_t {
-				cv := batch.column_at[u64](col_idx)!
-				v, valid := cv.at(row)!
+				v, valid := kv.col_u64.at(row)!
 				ensure_u8_buf_cap(mut key_buf, 9)
 				if !valid {
 					key_buf << u8(0)
@@ -904,8 +939,7 @@ fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 				}
 			}
 			.f32_t {
-				cv := batch.column_at[f32](col_idx)!
-				v, valid := cv.at(row)!
+				v, valid := kv.col_f32.at(row)!
 				ensure_u8_buf_cap(mut key_buf, 9)
 				if !valid {
 					key_buf << u8(0)
@@ -918,8 +952,7 @@ fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 				}
 			}
 			.f64_t {
-				cv := batch.column_at[f64](col_idx)!
-				v, valid := cv.at(row)!
+				v, valid := kv.col_f64.at(row)!
 				ensure_u8_buf_cap(mut key_buf, 9)
 				if !valid {
 					key_buf << u8(0)
@@ -932,8 +965,7 @@ fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 				}
 			}
 			.string_t {
-				sv := batch.string_column_at(col_idx)!
-				ts, valid := sv.at(row)!
+				ts, valid := kv.col_str.at(row)!
 				if !valid {
 					ensure_u8_buf_cap(mut key_buf, 1)
 					key_buf << u8(0)
@@ -953,8 +985,8 @@ fn encode_group_key_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 	}
 }
 
-fn read_key_scalars_row(batch &columnar.Batch, key_indices []int, key_kinds []schema.FieldKind, row int) ![]Scalar {
-	mut out := []Scalar{cap: key_indices.len}
+fn read_key_scalars_views_row(key_views []AggColView, row int) ![]Scalar {
+	mut out := []Scalar{cap: key_views.len}
 	mut ok := false
 	defer {
 		if !ok {
@@ -966,37 +998,35 @@ fn read_key_scalars_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 			}
 		}
 	}
-	for ki in 0 .. key_indices.len {
-		col_idx := key_indices[ki]
-		kind := key_kinds[ki]
-		match kind {
+	for ki in 0 .. key_views.len {
+		kv := &key_views[ki]
+		match kv.kind {
 			.bool_t {
-				v, valid := batch.bool_column_at(col_idx)!.at(row)!
+				v, valid := kv.col_bool.at(row)!
 				out << if valid { scalar_bool(v) } else { scalar_null() }
 			}
 			.i32_t {
-				v, valid := batch.column_at[i32](col_idx)!.at(row)!
+				v, valid := kv.col_i32.at(row)!
 				out << if valid { scalar_i32(v) } else { scalar_null() }
 			}
 			.i64_t {
-				v, valid := batch.column_at[i64](col_idx)!.at(row)!
+				v, valid := kv.col_i64.at(row)!
 				out << if valid { scalar_i64(v) } else { scalar_null() }
 			}
 			.u64_t {
-				v, valid := batch.column_at[u64](col_idx)!.at(row)!
+				v, valid := kv.col_u64.at(row)!
 				out << if valid { scalar_u64(v) } else { scalar_null() }
 			}
 			.f32_t {
-				v, valid := batch.column_at[f32](col_idx)!.at(row)!
+				v, valid := kv.col_f32.at(row)!
 				out << if valid { scalar_f32(v) } else { scalar_null() }
 			}
 			.f64_t {
-				v, valid := batch.column_at[f64](col_idx)!.at(row)!
+				v, valid := kv.col_f64.at(row)!
 				out << if valid { scalar_f64(v) } else { scalar_null() }
 			}
 			.string_t {
-				sv := batch.string_column_at(col_idx)!
-				s, valid := sv.clone_at(row)!
+				s, valid := kv.col_str.clone_at(row)!
 				if valid {
 					out << Scalar{
 						k:         .string_val
@@ -1016,71 +1046,70 @@ fn read_key_scalars_row(batch &columnar.Batch, key_indices []int, key_kinds []sc
 	return out
 }
 
-fn fold_batch_row_into_states(batch &columnar.Batch, row int, agg_col_indices []int, agg_input_kinds []schema.FieldKind, mut states []AggState) ! {
-	for ai in 0 .. states.len {
-		if states[ai].kind == .count_all {
-			states[ai].update_null()!
+fn fold_row_views_into_flat_states(agg_views []AggColView, row int, mut states []AggState, base int, n_aggs int) ! {
+	for ai in 0 .. n_aggs {
+		si := base + ai
+		if states[si].kind == .count_all {
+			states[si].update_null()!
 			continue
 		}
-		col_idx := agg_col_indices[ai]
-		kind := agg_input_kinds[ai]
-		match kind {
+		av := &agg_views[ai]
+		match av.kind {
 			.bool_t {
-				v, valid := batch.bool_column_at(col_idx)!.at(row)!
+				v, valid := av.col_bool.at(row)!
 				if !valid {
-					states[ai].update_null()!
+					states[si].update_null()!
 				} else {
-					states[ai].update_bool(v)!
+					states[si].update_bool(v)!
 				}
 			}
 			.i32_t {
-				v, valid := batch.column_at[i32](col_idx)!.at(row)!
+				v, valid := av.col_i32.at(row)!
 				if !valid {
-					states[ai].update_null()!
+					states[si].update_null()!
 				} else {
-					states[ai].update_i64(i64(v))!
+					states[si].update_i64(i64(v))!
 				}
 			}
 			.i64_t {
-				v, valid := batch.column_at[i64](col_idx)!.at(row)!
+				v, valid := av.col_i64.at(row)!
 				if !valid {
-					states[ai].update_null()!
+					states[si].update_null()!
 				} else {
-					states[ai].update_i64(v)!
+					states[si].update_i64(v)!
 				}
 			}
 			.u64_t {
-				v, valid := batch.column_at[u64](col_idx)!.at(row)!
+				v, valid := av.col_u64.at(row)!
 				if !valid {
-					states[ai].update_null()!
+					states[si].update_null()!
 				} else {
-					states[ai].update_u64(v)!
+					states[si].update_u64(v)!
 				}
 			}
 			.f32_t {
-				v, valid := batch.column_at[f32](col_idx)!.at(row)!
+				v, valid := av.col_f32.at(row)!
 				if !valid {
-					states[ai].update_null()!
+					states[si].update_null()!
 				} else {
-					states[ai].update_f64(f64(v))!
+					states[si].update_f64(f64(v))!
 				}
 			}
 			.f64_t {
-				v, valid := batch.column_at[f64](col_idx)!.at(row)!
+				v, valid := av.col_f64.at(row)!
 				if !valid {
-					states[ai].update_null()!
+					states[si].update_null()!
 				} else {
-					states[ai].update_f64(v)!
+					states[si].update_f64(v)!
 				}
 			}
 			.string_t {
-				sv := batch.string_column_at(col_idx)!
-				ts, valid := sv.at(row)!
+				ts, valid := av.col_str.at(row)!
 				if !valid {
-					states[ai].update_null()!
+					states[si].update_null()!
 				} else {
 					s := ts.clone_string()!
-					states[ai].update_string(s) or {
+					states[si].update_string(s) or {
 						if s.len > 0 {
 							unsafe { s.free() }
 						}
@@ -1095,6 +1124,562 @@ fn fold_batch_row_into_states(batch &columnar.Batch, row int, agg_col_indices []
 				return errors.new_literal(err_type_mismatch, .invalid_input, 'unsupported aggregate input column kind')
 			}
 		}
+	}
+}
+
+fn agg_states_slice_string_bytes(states []AggState, base int, n_aggs int) u64 {
+	mut total := u64(0)
+	for ai in 0 .. n_aggs {
+		total += u64(states[base + ai].min_str.len) + u64(states[base + ai].max_str.len)
+	}
+	return total
+}
+
+struct DirectIntRangeProbe {
+	ok           bool
+	has_non_null bool
+	min_uk       u64
+	span         u64
+}
+
+fn probe_direct_int_range(inputs []columnar.Batch, key_col_idx int, key_kind schema.FieldKind, max_span u64) !DirectIntRangeProbe {
+	mut has_non_null := false
+	mut min_uk := u64(0)
+	mut max_uk := u64(0)
+	for bi in 0 .. inputs.len {
+		rc := inputs[bi].row_count()
+		if rc == 0 {
+			continue
+		}
+		match key_kind {
+			.i32_t {
+				cv := inputs[bi].column_at[i32](key_col_idx)!
+				for r := 0; r < rc; r++ {
+					if v := cv.value(r) {
+						uk := u64(u32(v) ^ u32(0x80000000))
+						if !has_non_null {
+							min_uk = uk
+							max_uk = uk
+							has_non_null = true
+						} else {
+							if uk < min_uk {
+								min_uk = uk
+							} else if uk > max_uk {
+								max_uk = uk
+							}
+							if max_uk - min_uk > max_span {
+								return DirectIntRangeProbe{
+									ok: false
+								}
+							}
+						}
+					}
+				}
+			}
+			.i64_t {
+				cv := inputs[bi].column_at[i64](key_col_idx)!
+				for r := 0; r < rc; r++ {
+					if v := cv.value(r) {
+						uk := u64(v) ^ (u64(1) << 63)
+						if !has_non_null {
+							min_uk = uk
+							max_uk = uk
+							has_non_null = true
+						} else {
+							if uk < min_uk {
+								min_uk = uk
+							} else if uk > max_uk {
+								max_uk = uk
+							}
+							if max_uk - min_uk > max_span {
+								return DirectIntRangeProbe{
+									ok: false
+								}
+							}
+						}
+					}
+				}
+			}
+			.u64_t {
+				cv := inputs[bi].column_at[u64](key_col_idx)!
+				for r := 0; r < rc; r++ {
+					if uk := cv.value(r) {
+						if !has_non_null {
+							min_uk = uk
+							max_uk = uk
+							has_non_null = true
+						} else {
+							if uk < min_uk {
+								min_uk = uk
+							} else if uk > max_uk {
+								max_uk = uk
+							}
+							if max_uk - min_uk > max_span {
+								return DirectIntRangeProbe{
+									ok: false
+								}
+							}
+						}
+					}
+				}
+			}
+			else {
+				return DirectIntRangeProbe{
+					ok: false
+				}
+			}
+		}
+	}
+	return DirectIntRangeProbe{
+		ok:           true
+		has_non_null: has_non_null
+		min_uk:       min_uk
+		span:         if has_non_null { max_uk - min_uk } else { u64(0) }
+	}
+}
+
+fn append_direct_group(mut group_keys []Scalar, mut flat_states []AggState, key_sc Scalar, templates []AggState) int {
+	n_aggs := templates.len
+	new_idx := group_keys.len
+	if group_keys.len >= group_keys.cap {
+		new_gcap := if group_keys.cap == 0 { 64 } else { group_keys.cap * 2 }
+		mut next_keys := []Scalar{cap: new_gcap}
+		for i in 0 .. group_keys.len {
+			next_keys << group_keys[i]
+		}
+		if group_keys.cap > 0 {
+			unsafe { (&array(&group_keys)).free() }
+		}
+		unsafe {
+			group_keys = next_keys
+		}
+	}
+	if flat_states.len + n_aggs > flat_states.cap {
+		mut new_scap := if flat_states.cap == 0 {
+			64 * (if n_aggs > 0 { n_aggs } else { 1 })
+		} else {
+			flat_states.cap * 2
+		}
+		for new_scap < flat_states.len + n_aggs {
+			new_scap *= 2
+		}
+		mut next_st := []AggState{cap: new_scap}
+		for i in 0 .. flat_states.len {
+			next_st << flat_states[i]
+		}
+		if flat_states.cap > 0 {
+			unsafe { (&array(&flat_states)).free() }
+		}
+		unsafe {
+			flat_states = next_st
+		}
+	}
+	for ai in 0 .. n_aggs {
+		flat_states << templates[ai]
+	}
+	group_keys << key_sc
+	return new_idx
+}
+
+fn acquire_budget_chunked(mut budget resources.Budget, mut mem_lease resources.Lease, needed u64, max_budget u64) ! {
+	if needed > max_budget {
+		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'group_by exceeded memory budget')
+	}
+	if needed <= mem_lease.amount() {
+		return
+	}
+	mut target := needed + u64(65536)
+	if target < needed || target > max_budget {
+		target = max_budget
+	}
+	mem_lease.close()
+	mem_lease = budget.acquire(target) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'group_by exceeded memory budget')
+	}
+}
+
+fn build_direct_agg_output_batch(group_keys []Scalar, flat_states []AggState, offset int, take int, aggs []AggSpec, out_schema &schema.Schema, nan_pol NaNComparePolicy) !columnar.Batch {
+	n_aggs := aggs.len
+	mut finalized := []Scalar{cap: take * n_aggs}
+	defer {
+		for i in 0 .. finalized.len {
+			finalized[i].destroy()
+		}
+		if finalized.cap > 0 {
+			unsafe { finalized.free() }
+		}
+	}
+	mut sum_sbytes := u64(0)
+	for gi in 0 .. take {
+		base := (offset + gi) * n_aggs
+		for ai in 0 .. n_aggs {
+			sc := flat_states[base + ai].finalize()!
+			if sc.kind() == .string_val {
+				sum_sbytes += u64(sc.str_v.len)
+			}
+			finalized << sc
+		}
+	}
+	max_sbytes := if sum_sbytes == 0 {
+		1
+	} else if sum_sbytes > u64(max_i32) {
+		max_i32
+	} else {
+		int(sum_sbytes)
+	}
+	mut bb := alloc_slot[columnar.BatchBuilder]()!
+	unsafe {
+		*bb = columnar.new_batch_builder(out_schema, columnar.BatchConfig{
+			max_rows:         take
+			max_string_bytes: max_sbytes
+			nan_policy:       make_col_nan_policy(nan_pol)
+		}) or {
+			free_slot(bb)
+			return err
+		}
+	}
+	defer {
+		bb.destroy()
+		free_slot(bb)
+	}
+	mut f_idx := 0
+	for gi in 0 .. take {
+		append_scalar_to_builder(mut bb, 0, group_keys[offset + gi])!
+		for ai in 0 .. n_aggs {
+			append_scalar_to_builder(mut bb, 1 + ai, finalized[f_idx])!
+			f_idx++
+		}
+	}
+	res := bb.finish()!
+	return res
+}
+
+fn exec_direct_int_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_rows_in u64, key_col_idx int, key_kind schema.FieldKind, probe DirectIntRangeProbe, aggs []AggSpec, agg_col_indices []int, agg_input_kinds []schema.FieldKind, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, mut budget resources.Budget, mut mem_lease resources.Lease) !([]columnar.Batch, ExecStats) {
+	n_aggs := aggs.len
+	slot_len := if probe.has_non_null { int(probe.span) + 1 } else { 0 }
+	table_bytes := u64(slot_len) * u64(sizeof(i32))
+	mut non_str_mem := table_bytes
+	mut cur_str_mem := u64(0)
+	if non_str_mem > 0 {
+		mem_lease.close()
+		mem_lease = budget.acquire(non_str_mem) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'direct group_by table exceeded memory budget')
+		}
+	}
+
+	mut slot_to_group := []i32{len: slot_len, cap: slot_len, init: -1}
+	defer {
+		if slot_to_group.cap > 0 {
+			unsafe { slot_to_group.free() }
+		}
+	}
+	init_gcap := if !probe.has_non_null {
+		1
+	} else if slot_len > 0 && slot_len + 1 < 64 {
+		slot_len + 1
+	} else if total_rows_in < 64 {
+		int(total_rows_in)
+	} else {
+		64
+	}
+	mut group_keys := []Scalar{cap: init_gcap}
+	mut flat_states := []AggState{cap: init_gcap * (if n_aggs > 0 { n_aggs } else { 1 })}
+	mut agg_views := []AggColView{len: n_aggs, cap: n_aggs}
+	mut templates := []AggState{cap: n_aggs}
+	defer {
+		for i in 0 .. flat_states.len {
+			flat_states[i].destroy()
+		}
+		if flat_states.cap > 0 {
+			unsafe { (&array(&flat_states)).free() }
+		}
+		if group_keys.cap > 0 {
+			unsafe { (&array(&group_keys)).free() }
+		}
+		if agg_views.cap > 0 {
+			unsafe { agg_views.free() }
+		}
+		if templates.cap > 0 {
+			unsafe { (&array(&templates)).free() }
+		}
+	}
+	for ai in 0 .. n_aggs {
+		templates << new_agg_state(aggs[ai].kind, agg_input_kinds[ai], sem.nan_policy,
+			sem.overflow_policy)!
+	}
+
+	mut null_group_idx := i32(-1)
+	min_uk := probe.min_uk
+	group_est_cost := checked_add_u64(u64(sizeof(Scalar)), checked_mul_u64(u64(n_aggs),
+		u64(sizeof(AggState)))!)!
+	mut peak_used := non_str_mem
+	mut has_string_agg := false
+	for ai in 0 .. n_aggs {
+		if agg_input_kinds[ai] == .string_t {
+			has_string_agg = true
+			break
+		}
+	}
+
+	for bi in 0 .. inputs.len {
+		check_ctx_ready(&ctx)!
+		rc := inputs[bi].row_count()
+		if rc == 0 {
+			continue
+		}
+		for ai in 0 .. n_aggs {
+			agg_views[ai] = resolve_agg_col_view(&inputs[bi], agg_col_indices[ai], agg_input_kinds[ai])!
+		}
+		match key_kind {
+			.i32_t {
+				kv := inputs[bi].column_at[i32](key_col_idx)!
+				for r := 0; r < rc; r++ {
+					if (r & 4095) == 0 && r > 0 {
+						check_ctx_ready(&ctx)!
+					}
+					mut gidx := -1
+					if v := kv.value(r) {
+						slot := int((u64(u32(v) ^ u32(0x80000000))) - min_uk)
+						gidx = int(slot_to_group[slot])
+						if gidx < 0 {
+							non_str_mem += group_est_cost
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+							gidx = append_direct_group(mut group_keys, mut flat_states,
+								scalar_i32(v), templates)
+							slot_to_group[slot] = i32(gidx)
+						}
+					} else {
+						gidx = int(null_group_idx)
+						if gidx < 0 {
+							non_str_mem += group_est_cost
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+							gidx = append_direct_group(mut group_keys, mut flat_states,
+								scalar_null(), templates)
+							null_group_idx = i32(gidx)
+						}
+					}
+					base := gidx * n_aggs
+					if has_string_agg {
+						before_s := agg_states_slice_string_bytes(flat_states, base, n_aggs)
+						fold_row_views_into_flat_states(agg_views, r, mut flat_states,
+							base, n_aggs)!
+						after_s := agg_states_slice_string_bytes(flat_states, base, n_aggs)
+						if after_s != before_s {
+							cur_str_mem = cur_str_mem - before_s + after_s
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+						}
+					} else {
+						fold_row_views_into_flat_states(agg_views, r, mut flat_states,
+							base, n_aggs)!
+					}
+				}
+			}
+			.i64_t {
+				kv := inputs[bi].column_at[i64](key_col_idx)!
+				for r := 0; r < rc; r++ {
+					if (r & 4095) == 0 && r > 0 {
+						check_ctx_ready(&ctx)!
+					}
+					mut gidx := -1
+					if v := kv.value(r) {
+						slot := int((u64(v) ^ (u64(1) << 63)) - min_uk)
+						gidx = int(slot_to_group[slot])
+						if gidx < 0 {
+							non_str_mem += group_est_cost
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+							gidx = append_direct_group(mut group_keys, mut flat_states,
+								scalar_i64(v), templates)
+							slot_to_group[slot] = i32(gidx)
+						}
+					} else {
+						gidx = int(null_group_idx)
+						if gidx < 0 {
+							non_str_mem += group_est_cost
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+							gidx = append_direct_group(mut group_keys, mut flat_states,
+								scalar_null(), templates)
+							null_group_idx = i32(gidx)
+						}
+					}
+					base := gidx * n_aggs
+					if has_string_agg {
+						before_s := agg_states_slice_string_bytes(flat_states, base, n_aggs)
+						fold_row_views_into_flat_states(agg_views, r, mut flat_states,
+							base, n_aggs)!
+						after_s := agg_states_slice_string_bytes(flat_states, base, n_aggs)
+						if after_s != before_s {
+							cur_str_mem = cur_str_mem - before_s + after_s
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+						}
+					} else {
+						fold_row_views_into_flat_states(agg_views, r, mut flat_states,
+							base, n_aggs)!
+					}
+				}
+			}
+			.u64_t {
+				kv := inputs[bi].column_at[u64](key_col_idx)!
+				for r := 0; r < rc; r++ {
+					if (r & 4095) == 0 && r > 0 {
+						check_ctx_ready(&ctx)!
+					}
+					mut gidx := -1
+					if uk := kv.value(r) {
+						slot := int(uk - min_uk)
+						gidx = int(slot_to_group[slot])
+						if gidx < 0 {
+							non_str_mem += group_est_cost
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+							gidx = append_direct_group(mut group_keys, mut flat_states,
+								scalar_u64(uk), templates)
+							slot_to_group[slot] = i32(gidx)
+						}
+					} else {
+						gidx = int(null_group_idx)
+						if gidx < 0 {
+							non_str_mem += group_est_cost
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+							gidx = append_direct_group(mut group_keys, mut flat_states,
+								scalar_null(), templates)
+							null_group_idx = i32(gidx)
+						}
+					}
+					base := gidx * n_aggs
+					if has_string_agg {
+						before_s := agg_states_slice_string_bytes(flat_states, base, n_aggs)
+						fold_row_views_into_flat_states(agg_views, r, mut flat_states,
+							base, n_aggs)!
+						after_s := agg_states_slice_string_bytes(flat_states, base, n_aggs)
+						if after_s != before_s {
+							cur_str_mem = cur_str_mem - before_s + after_s
+							needed := non_str_mem + cur_str_mem
+							if needed > peak_used {
+								peak_used = needed
+							}
+							acquire_budget_chunked(mut budget, mut mem_lease, needed,
+								exec_cfg.memory_budget_bytes)!
+						}
+					} else {
+						fold_row_views_into_flat_states(agg_views, r, mut flat_states,
+							base, n_aggs)!
+					}
+				}
+			}
+			else {}
+		}
+	}
+
+	peak_mem := peak_used
+	n_groups := group_keys.len
+	n_out := ceil_div_pos(n_groups, exec_cfg.batch_size)
+	mut out_batches := []columnar.Batch{cap: n_out}
+	mut out_ok := false
+	defer {
+		if !out_ok {
+			for i in 0 .. out_batches.len {
+				out_batches[i].destroy()
+			}
+			if out_batches.cap > 0 {
+				unsafe { (&array(&out_batches)).free() }
+			}
+		}
+	}
+	mut offset := 0
+	for offset < n_groups {
+		check_ctx_ready(&ctx)!
+		rem := n_groups - offset
+		take := if rem < exec_cfg.batch_size { rem } else { exec_cfg.batch_size }
+		b := build_direct_agg_output_batch(group_keys, flat_states, offset, take, aggs,
+			out_schema, sem.nan_policy)!
+		out_batches << b
+		offset += take
+	}
+	out_ok = true
+	return out_batches, ExecStats{
+		batches_in:        u64(inputs.len)
+		batches_out:       u64(out_batches.len)
+		rows_in:           total_rows_in
+		rows_out:          u64(n_groups)
+		peak_memory_bytes: peak_mem
+	}
+}
+
+fn create_agg_group_from_views(key_views []AggColView, row int, aggs []AggSpec, agg_input_kinds []schema.FieldKind, sem PlanSemantics, key_buf []u8, next_idx int) !AggGroup {
+	mut kv := read_key_scalars_views_row(key_views, row)!
+	mut ok := false
+	mut st_arr := []AggState{cap: aggs.len}
+	defer {
+		if !ok {
+			for i in 0 .. st_arr.len {
+				st_arr[i].destroy()
+			}
+			if st_arr.cap > 0 {
+				unsafe { st_arr.free() }
+			}
+			for i in 0 .. kv.len {
+				kv[i].destroy()
+			}
+			if kv.cap > 0 {
+				unsafe { kv.free() }
+			}
+		}
+	}
+	for ai in 0 .. aggs.len {
+		st_arr << new_agg_state(aggs[ai].kind, agg_input_kinds[ai], sem.nan_policy,
+			sem.overflow_policy)!
+	}
+	mut kb_copy := []u8{len: key_buf.len, cap: key_buf.len}
+	for ki in 0 .. key_buf.len {
+		kb_copy[ki] = key_buf[ki]
+	}
+	ok = true
+	return AggGroup{
+		key_bytes: kb_copy
+		key_vals:  kv
+		states:    st_arr
+		next_idx:  next_idx
 	}
 }
 
@@ -1188,43 +1773,6 @@ fn make_col_nan_policy(pol NaNComparePolicy) columnar.NaNPolicy {
 	}
 }
 
-fn create_agg_group(batch &columnar.Batch, row int, key_indices []int, key_kinds []schema.FieldKind, aggs []AggSpec, agg_input_kinds []schema.FieldKind, sem PlanSemantics, key_buf []u8, next_idx int) !AggGroup {
-	mut kv := read_key_scalars_row(batch, key_indices, key_kinds, row)!
-	mut ok := false
-	mut st_arr := []AggState{cap: aggs.len}
-	defer {
-		if !ok {
-			for i in 0 .. st_arr.len {
-				st_arr[i].destroy()
-			}
-			if st_arr.cap > 0 {
-				unsafe { st_arr.free() }
-			}
-			for i in 0 .. kv.len {
-				kv[i].destroy()
-			}
-			if kv.cap > 0 {
-				unsafe { kv.free() }
-			}
-		}
-	}
-	for ai in 0 .. aggs.len {
-		st_arr << new_agg_state(aggs[ai].kind, agg_input_kinds[ai], sem.nan_policy,
-			sem.overflow_policy)!
-	}
-	mut kb_copy := []u8{len: key_buf.len, cap: key_buf.len}
-	for ki in 0 .. key_buf.len {
-		kb_copy[ki] = key_buf[ki]
-	}
-	ok = true
-	return AggGroup{
-		key_bytes: kb_copy
-		key_vals:  kv
-		states:    st_arr
-		next_idx:  next_idx
-	}
-}
-
 fn agg_states_string_bytes(states []AggState) u64 {
 	mut total := u64(0)
 	for i in 0 .. states.len {
@@ -1310,23 +1858,29 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 		}
 	}
 
-	mut budget := resources.new_budget(resources.BudgetOptions{
-		limits:            resources.Limits{
-			soft: resources.finite_limit(exec_cfg.memory_budget_bytes)
-			hard: resources.finite_limit(exec_cfg.memory_budget_bytes)
+	mut budget := alloc_slot[resources.Budget]()!
+	unsafe {
+		*budget = resources.new_budget(resources.BudgetOptions{
+			limits:            resources.Limits{
+				soft: resources.finite_limit(exec_cfg.memory_budget_bytes)
+				hard: resources.finite_limit(exec_cfg.memory_budget_bytes)
+			}
+			max_active_leases: 64
+		}) or {
+			free_slot(budget)
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_config, .invalid_input, 'failed to init agg budget')
 		}
-		max_active_leases: 64
-	}) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to init agg budget')
 	}
 	defer {
 		budget.destroy()
+		free_slot(budget)
 	}
 
-	mut mem_lease := resources.Lease{}
+	mut mem_lease := alloc_slot[resources.Lease]()!
 	defer {
 		mem_lease.close()
+		free_slot(mem_lease)
 	}
 
 	mut total_rows_in := u64(0)
@@ -1337,9 +1891,11 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 	// Global aggregation (0 keys) always emits 1 row even on 0 input rows.
 	if keys.len == 0 {
 		base_cost := u64(aggs.len) * 64 + 64
-		mem_lease = budget.acquire(base_cost) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'global aggregate exceeded memory budget')
+		unsafe {
+			*mem_lease = budget.acquire(base_cost) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'global aggregate exceeded memory budget')
+			}
 		}
 		mut states := []AggState{cap: aggs.len}
 		defer {
@@ -1354,23 +1910,37 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 			states << new_agg_state(aggs[ai].kind, agg_input_kinds[ai], sem.nan_policy,
 				sem.overflow_policy)!
 		}
+		mut agg_views := []AggColView{len: aggs.len, cap: aggs.len}
+		defer {
+			if agg_views.cap > 0 {
+				unsafe { agg_views.free() }
+			}
+		}
 		mut cur_str_mem := u64(0)
 		for bi in 0 .. inputs.len {
 			check_ctx_ready(&ctx)!
 			rc := inputs[bi].row_count()
+			if rc == 0 {
+				continue
+			}
+			for ai in 0 .. aggs.len {
+				agg_views[ai] = resolve_agg_col_view(&inputs[bi], agg_col_indices[ai],
+					agg_input_kinds[ai])!
+			}
 			for r in 0 .. rc {
 				before_s := agg_states_string_bytes(states)
-				fold_batch_row_into_states(&inputs[bi], r, agg_col_indices, agg_input_kinds,
-					mut states)!
+				fold_row_views_into_flat_states(agg_views, r, mut states, 0, aggs.len)!
 				after_s := agg_states_string_bytes(states)
 				if after_s != before_s {
 					cur_str_mem = cur_str_mem - before_s + after_s
 					needed := base_cost + cur_str_mem
 					if needed > mem_lease.amount() {
 						mem_lease.close()
-						mem_lease = budget.acquire(needed) or {
-							errors.destroy_error(err)
-							return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'aggregate string exceeded memory budget')
+						unsafe {
+							*mem_lease = budget.acquire(needed) or {
+								errors.destroy_error(err)
+								return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'aggregate string exceeded memory budget')
+							}
 						}
 					}
 				}
@@ -1440,6 +2010,37 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 		}
 	}
 
+	// Fast path (AC-53): direct-addressed array aggregation for single bounded integer keys.
+	// If direct-table overhead ever exhausts a tight budget, release the lease and fall back
+	// to HashMap so direct addressing never fails a query that HashMap can execute.
+	if keys.len == 1 && (key_kinds[0] == .i32_t || key_kinds[0] == .i64_t || key_kinds[0] == .u64_t) {
+		probe := probe_direct_int_range(inputs, key_indices[0], key_kinds[0], direct_agg_max_span)!
+		if probe.ok {
+			slot_len := if probe.has_non_null { probe.span + 1 } else { u64(0) }
+			table_bytes := slot_len * u64(sizeof(i32))
+			if table_bytes == 0 || table_bytes <= exec_cfg.memory_budget_bytes / 4 {
+				if out_b, st := exec_direct_int_aggregate(mut ctx, inputs, total_rows_in,
+					key_indices[0], key_kinds[0], probe, aggs, agg_col_indices, agg_input_kinds,
+					out_schema, sem, exec_cfg, mut budget, mut mem_lease)
+				{
+					return out_b, st
+				} else {
+					if errors.code_of(err) != err_memory_budget_exceeded {
+						return err
+					}
+					errors.destroy_error(err)
+					mem_lease.close()
+				}
+			}
+		}
+	}
+
+	return exec_hash_map_aggregate(mut ctx, inputs, total_rows_in, keys, key_indices, key_kinds,
+		aggs, agg_col_indices, agg_input_kinds, out_schema, sem, exec_cfg, mut budget,
+		mut mem_lease)
+}
+
+fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_rows_in u64, keys []string, key_indices []int, key_kinds []schema.FieldKind, aggs []AggSpec, agg_col_indices []int, agg_input_kinds []schema.FieldKind, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, mut budget resources.Budget, mut mem_lease resources.Lease) !([]columnar.Batch, ExecStats) {
 	hb := hash.new_hash_builder(exec_cfg.hash_seed)
 	mut map_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
 		initial_cap:  16
@@ -1466,9 +2067,17 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 		}
 	}
 	mut key_buf := []u8{cap: 64}
+	mut key_views := []AggColView{len: keys.len, cap: keys.len}
+	mut agg_views := []AggColView{len: aggs.len, cap: aggs.len}
 	defer {
 		if key_buf.cap > 0 {
 			unsafe { key_buf.free() }
+		}
+		if key_views.cap > 0 {
+			unsafe { key_views.free() }
+		}
+		if agg_views.cap > 0 {
+			unsafe { agg_views.free() }
 		}
 	}
 
@@ -1478,9 +2087,17 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 	for bi in 0 .. inputs.len {
 		check_ctx_ready(&ctx)!
 		rc := inputs[bi].row_count()
+		if rc == 0 {
+			continue
+		}
+		for ki in 0 .. keys.len {
+			key_views[ki] = resolve_agg_col_view(&inputs[bi], key_indices[ki], key_kinds[ki])!
+		}
+		for ai in 0 .. aggs.len {
+			agg_views[ai] = resolve_agg_col_view(&inputs[bi], agg_col_indices[ai], agg_input_kinds[ai])!
+		}
 		for r in 0 .. rc {
-			encode_group_key_row(&inputs[bi], key_indices, key_kinds, r, sem.nan_policy,
-				mut key_buf)!
+			encode_group_key_views_row(key_views, r, sem.nan_policy, mut key_buf)!
 			h := hb.hash_bytes(key_buf)
 			mut gidx := -1
 			if head := map_buckets.get(h) {
@@ -1506,8 +2123,8 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 				}
 				old_head := map_buckets.get(h) or { -1 }
 				new_idx := groups.len
-				grp := create_agg_group(&inputs[bi], r, key_indices, key_kinds, aggs,
-					agg_input_kinds, sem, key_buf, old_head)!
+				grp := create_agg_group_from_views(key_views, r, aggs, agg_input_kinds,
+					sem, key_buf, old_head)!
 				if groups.len >= groups.cap {
 					new_cap := if groups.cap == 0 { 16 } else { groups.cap * 2 }
 					mut grown := []AggGroup{cap: new_cap}
@@ -1527,8 +2144,8 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 				gidx = new_idx
 			}
 			before_s := agg_states_string_bytes(groups[gidx].states)
-			fold_batch_row_into_states(&inputs[bi], r, agg_col_indices, agg_input_kinds,
-				mut groups[gidx].states)!
+			fold_row_views_into_flat_states(agg_views, r, mut groups[gidx].states, 0,
+				aggs.len)!
 			after_s := agg_states_string_bytes(groups[gidx].states)
 			if after_s != before_s {
 				cur_str_mem = cur_str_mem - before_s + after_s

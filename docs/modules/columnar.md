@@ -67,6 +67,16 @@ pub enum ArrowFieldIdPolicy {
 	preserve_required
 }
 
+pub enum DictCmpOp {
+	unset
+	eq
+	ne
+	lt
+	le
+	gt
+	ge
+}
+
 pub struct ColumnConfig {
 pub:
 	max_rows       int
@@ -187,14 +197,27 @@ and strictly distinguishes `NULL` from `""`.
 - `(b &Batch) compact_mask(mask []u64) !Batch` — compacts directly from an LSB-first `[]u64` selection bitmask (ignoring trailing bits `>= row_count()`; O(columns) zero-copy when all rows are selected).
 - `ColumnView[T].validity_word(word_idx int) u64`, `BoolColumnView.validity_word(word_idx int) u64`, `BoolColumnView.bits_word(word_idx int) u64`, `StringColumnView.validity_word(word_idx int) u64` — 0-alloc 64-bit bitmap word access supporting sliced non-byte-aligned offsets.
 
-## 6. Dictionary Encoding (`StringDictionary` & `IntDictionary`)
+## 6. Dictionary Encoding, Predicates & Remap (`StringDictionary`, `IntDictionary`, `DictRemap`)
 
 - `encode_string_column(col StringColumnView, cfg DictConfig) !StringDictionary`
 - `string_dict_from_parts(dict_values []string, codes []i32, valid_mask &bitset.BitSet, cfg DictConfig) !StringDictionary`
 - `(d &StringDictionary) decode() !StringColumn`, `len() int`, `dict_len() int`, `null_count() int`, `is_valid() bool`, `code_at(row int) !(i32, bool)`, `dict_value(code i32) !TextSlice`, `value_at(row int) !(TextSlice, bool)`, `destroy()`
+- Dictionary-coded predicates & compaction on `StringDictionary` (evaluate once over `dict_len()` unique entries, scan codes without decoding rows; NULL rows never match, including `.ne`; fail closed on `.unset` `DictCmpOp` or invalid UTF-8):
+  - `(d &StringDictionary) filter_cmp(op DictCmpOp, target string) !Selection`
+  - `(d &StringDictionary) filter_range(lo string, hi string, lo_inclusive bool, hi_inclusive bool) !Selection`
+  - `(d &StringDictionary) filter_in(targets []string) !Selection`
+  - `(d &StringDictionary) compact_codes(sel &Selection) !StringDictionary`
+- Cross-batch remap & unification for `StringDictionary`:
+  - `build_string_dict_remap(src &StringDictionary, dst &StringDictionary, seed hash.HashSeed) !DictRemap`
+  - `(d &StringDictionary) apply_remap(target_dict &StringDictionary, remap &DictRemap) !StringDictionary` (fails closed with `err_invalid_dictionary` if any live row maps to an absent code)
+  - `merge_string_dictionaries(a &StringDictionary, b &StringDictionary, cfg DictConfig) !StringDictionary`
 - `encode_i64_column(col ColumnView[i64], cfg DictConfig) !IntDictionary`
 - `i64_dict_from_parts(dict_values []i64, codes []i32, valid_mask &bitset.BitSet, cfg DictConfig) !IntDictionary`
 - `(d &IntDictionary) decode() !Column[i64]`, `len() int`, `dict_len() int`, `null_count() int`, `is_valid() bool`, `code_at(row int) !(i32, bool)`, `dict_value(code i32) !i64`, `value_at(row int) !(i64, bool)`, `destroy()`
+- Symmetric zero-decode predicates, compaction, remap & unification on `IntDictionary`:
+  - `(d &IntDictionary) filter_cmp(op DictCmpOp, target i64) !Selection`, `filter_range(lo i64, hi i64, lo_inclusive bool, hi_inclusive bool) !Selection`, `filter_in(targets []i64) !Selection`, `compact_codes(sel &Selection) !IntDictionary`
+  - `build_i64_dict_remap(src &IntDictionary, dst &IntDictionary, seed hash.HashSeed) !DictRemap`, `(d &IntDictionary) apply_remap(target_dict &IntDictionary, remap &DictRemap) !IntDictionary`, `merge_i64_dictionaries(a &IntDictionary, b &IntDictionary, cfg DictConfig) !IntDictionary`
+- `DictRemap` (single-owner, idempotent `destroy()` under `-gc none`): `len() int`, `is_valid() bool`, `map_code(old_code i32) !(i32, bool)`, `destroy()`.
 
 ## 7. Arrow C Data Interface & `field_id` Metadata (`columnar/arrow_abi.h`, `columnar/arrow.v`, `columnar/metadata.v`)
 

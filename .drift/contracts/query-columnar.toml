@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "query-columnar"
-intent = "Verify equal-length Batch invariant, derived-schema projection ordering and slice survival across parent destruction, strict NULL vs 0 vs NaN and NULL vs empty string distinctions, immutable BytesColumn and BoolColumn views, Selection order-preserving compaction and collections.bitset interop, Dictionary encoding with index-bounds enforcement, zero-copy and copy Arrow C Data Interface export/import with per-root idempotent release and fail-closed ABI validation, single-lease budget rollback, and unset/zero-value rejection in query.columnar."
+intent = "Verify equal-length Batch invariant, derived-schema projection ordering and slice survival across parent destruction, strict NULL vs 0 vs NaN and NULL vs empty string distinctions, immutable BytesColumn and BoolColumn views, Selection order-preserving compaction and collections.bitset interop, Dictionary encoding with index-bounds enforcement plus zero-decode dictionary predicates, compaction, and cross-batch remap/unification, zero-copy and copy Arrow C Data Interface export/import with per-root idempotent release and fail-closed ABI validation, single-lease budget rollback, and unset/zero-value rejection in query.columnar."
 
 [use]
 profile = "query-api@1"
@@ -148,6 +148,19 @@ then.int_tertiary = 72112
 then.bool_output = true
 then.bool_secondary = true
 then.text_output = "alpha:10,beta:42"
+
+[cases.dictionary-coded-predicates-compact-and-remap]
+at = ["unit"]
+writes = []
+when.operation = "dictionary_coded_pred_remap"
+then.ok = true
+then.error_code = ""
+then.int_output = 7
+then.int_secondary = 72101
+then.int_tertiary = 72111
+then.bool_output = true
+then.bool_secondary = true
+then.items = [2, 3, 4]
 
 [approval]
 behavior_ref = "dr2b:b527fa8b3c52"

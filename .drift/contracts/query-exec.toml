@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "query-exec"
-intent = "Verify bounded-batch vectorized BatchCursor execution with clean EOS, err_closed, Sort/Limit ordering, cooperative base.context cancellation and deadline expiration, end-to-end optimizer equivalence including COUNT(*) and short-circuit fallible barriers, SipHash-2-4 hash aggregation with NULL and signed-zero normalization plus exact 128-bit associative AggState.merge, 6-kind hash join with duplicate multiplicity and NullMatchPolicy, controlled CRC32C spill enforcement/corruption/trailing-bytes/cleanup, flow.Channel streaming bridges across all send/close outcomes, and typed PlanDescriptor ExternalEngineRef Arrow delegation in query."
+intent = "Verify bounded-batch vectorized BatchCursor execution with clean EOS, err_closed, Sort/Limit ordering, external run-generation and multi-pass k-way tournament-tree merge sort under memory_budget_bytes with temp cleanup, cooperative base.context cancellation and deadline expiration, end-to-end optimizer equivalence including COUNT(*) and short-circuit fallible barriers, SipHash-2-4 and direct-addressed integer aggregation with NULL and signed-zero normalization plus exact 128-bit associative AggState.merge, 6-kind hash join with duplicate multiplicity, NullMatchPolicy, probe-side Bloom filter pushdown, and adaptive multi-pass radix spill partitioning with skew/heavy-hitter bounds, controlled CRC32C spill enforcement/corruption/trailing-bytes/cleanup, flow.Channel streaming bridges across all send/close outcomes, and typed PlanDescriptor ExternalEngineRef Arrow delegation in query."
 
 [use]
 profile = "query-api@1"
@@ -13,7 +13,7 @@ indirect = "none"
 
 [bind]
 code = [
-  "exec.v", "filter_vec.v", "pull.v", "aggregate.v", "join.v", "spill.v", "flow_bridge.v",
+  "exec.v", "sort.v", "filter_vec.v", "pull.v", "aggregate.v", "join.v", "spill.v", "flow_bridge.v",
   "adapter.v", "query_exec_test.v", "query_exec_laws_test.v", "query_pull_test.v",
 ]
 
@@ -182,6 +182,54 @@ then.int_tertiary = 72010
 then.bool_output = true
 then.bool_secondary = true
 then.items = [2, 4, 6, 9, 0]
+
+[cases.external-kway-merge-sort-stable-and-cleanup]
+at = ["unit"]
+writes = []
+when.operation = "external_kway_sort_stable_cleanup"
+when.int_limit = 2048
+then.ok = true
+then.error_code = ""
+then.int_output = 600
+then.int_secondary = 72014
+then.int_tertiary = 72007
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.direct-addressed-integer-aggregate-parity]
+at = ["unit"]
+writes = []
+when.operation = "direct_addressed_int_agg_parity"
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 3
+then.int_tertiary = 300
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.bloom-probe-join-all-kinds-multiset-parity]
+at = ["unit"]
+writes = []
+when.operation = "bloom_probe_join_all_kinds"
+when.int_limit = 128
+then.ok = true
+then.error_code = ""
+then.int_output = 12
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.adaptive-radix-spill-join-skew-and-heavy-hitter]
+at = ["unit"]
+writes = []
+when.operation = "adaptive_radix_spill_join_skew"
+when.int_limit = 2048
+then.ok = true
+then.error_code = ""
+then.int_output = 12
+then.int_secondary = 72014
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:971bfe3ddb70"

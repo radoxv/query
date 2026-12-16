@@ -172,14 +172,21 @@ and `ArrowArray` in `columnar/arrow_abi.h`):
 ## 6. Memory Budgets, Controlled Spill & Honest Boundaries
 
 - **Application-level budget accounting:** `ExecConfig.memory_budget_bytes` is
-  enforced via `base.resources.Budget` for `Aggregate` group states (keys and
-  string accumulators) and checked arithmetic accounting for `Join` (build-side
-  size + pair index array) and `Sort` (row index and key buffers). In `0.1.0`,
-  Grace hash spill uses single-level hash partitioning (4 partitions) for `Join`
-  (note: concatenated inputs remain resident during partitioning in `0.1.0`),
-  while `Aggregate` and `Sort` operate within `memory_budget_bytes` (failing
-  closed with `err_memory_budget_exceeded` if exceeded). This is
-  application-level accounting, not OS cgroup or RSS isolation.
+  enforced via `base.resources.Budget` for `Aggregate` group states (direct-addressed
+  slot table, keys, and string accumulators) and checked arithmetic accounting for
+  `Join` (build-side size + optional Bloom filter + pair index array) and `Sort`
+  (run buffers, row index arrays, and k-way merge chunk buffers + output chunk).
+  Under `.spill_memory_codec` and `.spill_to_dir`, `Join` uses adaptive multi-pass
+  radix partitioning (`4..64` partitions/pass with bounded depth and heavy-hitter
+  termination; note that concatenated join inputs remain resident during initial
+  partitioning), and `Sort` uses byte-bounded run-generation plus multi-pass
+  tournament-tree k-way merge (streaming input on non-blocking limit-free child
+  chains and streaming output lazily through `BatchCursor.next()` when `Sort` is
+  the plan root; multi-pass merges keep old and new pass stores concurrently live
+  during a pass, requiring ~2x input frame bytes in `max_spill_bytes`), while
+  `Aggregate` operates within `memory_budget_bytes` (failing closed with
+  `err_memory_budget_exceeded` if exceeded). This is application-level accounting,
+  not OS cgroup or RSS isolation.
 - **Spill policies:**
   - `.forbid_spill`: zero temporary files or spill frames; fails closed with
     `err_memory_budget_exceeded` (`72014`) whenever tracked operator memory

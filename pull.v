@@ -169,7 +169,7 @@ fn destroy_pull_cursor_state(mut st PullCursorState) {
 	st.closed = true
 }
 
-fn collect_streaming_chain(p &Plan) ![]int {
+fn collect_streaming_chain_from(p &Plan, start_idx int) ![]int {
 	mut rev := []int{cap: p.nodes.len}
 	mut ok := false
 	defer {
@@ -177,7 +177,7 @@ fn collect_streaming_chain(p &Plan) ![]int {
 			unsafe { rev.free() }
 		}
 	}
-	mut idx := p.root_idx
+	mut idx := start_idx
 	for idx >= 0 && idx < p.nodes.len {
 		n := &p.nodes[idx]
 		rev << idx
@@ -195,6 +195,33 @@ fn collect_streaming_chain(p &Plan) ![]int {
 		}
 	}
 	return errors.new_literal(err_uninitialized, .invalid_input, 'malformed plan node chain')
+}
+
+fn collect_streaming_chain(p &Plan) ![]int {
+	return collect_streaming_chain_from(p, p.root_idx)
+}
+
+fn open_internal_pull_from_node_no_limit(p &Plan, start_idx int, cfg ExecConfig) !PullCursor {
+	rev := collect_streaming_chain_from(p, start_idx)!
+	defer {
+		if rev.cap > 0 {
+			unsafe { rev.free() }
+		}
+	}
+	// Preserve eager error semantics when a LIMIT sits above potentially fallible stages
+	// inside a child subplan (e.g., Scan -> ProjectExpr(1/0) -> Limit(0) -> Sort).
+	for idx in rev {
+		if p.nodes[idx].kind == .node_limit {
+			return errors.new_literal(err_blocking_plan, .unsupported, 'child limit uses eager evaluation for error parity')
+		}
+	}
+	leaf := &p.nodes[rev[rev.len - 1]]
+	mode := if leaf.kind == .node_scan_source {
+		PullSourceMode.flow_source
+	} else {
+		PullSourceMode.retained_batches
+	}
+	return build_pull_cursor_from_chain(p, rev, mode, SourceRef{}, cfg)
 }
 
 fn build_pull_cursor_from_chain(p &Plan, rev_chain []int, mode PullSourceMode, src SourceRef, cfg ExecConfig) !PullCursor {
@@ -215,7 +242,7 @@ fn build_pull_cursor_from_chain(p &Plan, rev_chain []int, mode PullSourceMode, s
 	st.mode = mode
 	st.sem = p.cfg.semantics
 	st.cfg = cfg
-	st.out_schema = clone_schema_exact(&p.nodes[p.root_idx].out_schema)!
+	st.out_schema = clone_schema_exact(&p.nodes[rev_chain[0]].out_schema)!
 	if leaf.declared_schema.is_valid() {
 		st.declared_schema = clone_schema_exact(&leaf.declared_schema)!
 	} else {

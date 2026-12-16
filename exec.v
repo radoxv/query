@@ -53,8 +53,10 @@ pub:
 pub struct BatchCursor {
 mut:
 	batches     []columnar.Batch
+	ext_sort    &ExtSortMergeState = unsafe { nil }
 	cursor_idx  int
 	closed      bool
+	failed      bool
 	eos         bool
 	initialized bool
 	st          ExecStats
@@ -928,6 +930,8 @@ fn exec_topn_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &s
 			rows_in:           sst.rows_in
 			rows_out:          rows_out
 			peak_memory_bytes: sst.peak_memory_bytes
+			spilled_batches:   sst.spilled_batches
+			spilled_bytes:     sst.spilled_bytes
 		}
 	}
 	k := int(k_u64)
@@ -1204,146 +1208,6 @@ fn exec_topn_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &s
 		rows_in:           u64(total_rows)
 		rows_out:          u64(out_n)
 		peak_memory_bytes: peak_mem
-	}
-}
-
-fn exec_sort_batches(mut ctx bctx.Context, inputs []columnar.Batch, in_schema &schema.Schema, keys []SortKey, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, ExecStats) {
-	check_ctx_ready(&ctx)!
-	mut actual_s_slot := alloc_slot[schema.Schema]()!
-	mut has_actual_s := false
-	defer {
-		if has_actual_s {
-			actual_s_slot.destroy()
-		}
-		free_slot(actual_s_slot)
-	}
-	if inputs.len > 0 {
-		unsafe {
-			*actual_s_slot = inputs[0].clone_schema()!
-		}
-		has_actual_s = true
-	}
-	effective_schema := if has_actual_s { actual_s_slot } else { in_schema }
-	if sem.nan_policy == .reject_nan {
-		validate_non_finite_all_float_cols(inputs, effective_schema)!
-	}
-	nan_col := make_col_nan_policy(sem.nan_policy)
-	mut all_b := alloc_slot[columnar.Batch]()!
-	unsafe {
-		*all_b = concat_batches_with_schema(inputs, effective_schema, nan_col) or {
-			free_slot(all_b)
-			return err
-		}
-	}
-	n := all_b.row_count()
-	if n == 0 {
-		all_b.destroy()
-		free_slot(all_b)
-		return []columnar.Batch{}, ExecStats{
-			batches_in: u64(inputs.len)
-		}
-	}
-	sort_mem := all_b.size_bytes() + u64(n) * u64(sizeof(int)) * 2 + 64
-	if sort_mem > exec_cfg.memory_budget_bytes {
-		all_b.destroy()
-		free_slot(all_b)
-		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'sort memory exceeds memory_budget_bytes')
-	}
-	mut views := []SortKeyView{cap: keys.len}
-	mut indices := []int{len: n}
-	mut scratch := []int{len: n}
-	defer {
-		all_b.destroy()
-		free_slot(all_b)
-		if views.cap > 0 {
-			unsafe { views.free() }
-		}
-		if indices.cap > 0 {
-			unsafe { indices.free() }
-		}
-		if scratch.cap > 0 {
-			unsafe { scratch.free() }
-		}
-	}
-	for k in keys {
-		ci, ck := find_schema_col_index(effective_schema, k.column)!
-		views << resolve_sort_key_view(all_b, ci, ck)!
-	}
-
-	for i in 0 .. n {
-		indices[i] = i
-	}
-
-	// Bottom-up stable merge sort
-	mut width := 1
-	for width < n {
-		check_ctx_ready(&ctx)!
-		mut i := 0
-		for i < n {
-			left := i
-			mid := if i + width < n { i + width } else { n }
-			right := if i + 2 * width < n { i + 2 * width } else { n }
-			mut l := left
-			mut r := mid
-			mut k := left
-			for l < mid && r < right {
-				c := compare_sort_rows_cached(views, indices[l], indices[r], keys)
-				if c <= 0 {
-					scratch[k] = indices[l]
-					l++
-				} else {
-					scratch[k] = indices[r]
-					r++
-				}
-				k++
-			}
-			for l < mid {
-				scratch[k] = indices[l]
-				l++
-				k++
-			}
-			for r < right {
-				scratch[k] = indices[r]
-				r++
-				k++
-			}
-			for p in left .. right {
-				indices[p] = scratch[p]
-			}
-			i += 2 * width
-		}
-		width *= 2
-	}
-
-	mut sel := alloc_slot[columnar.Selection]()!
-	unsafe {
-		*sel = columnar.new_selection(indices, n, .allow_reorder) or {
-			free_slot(sel)
-			return err
-		}
-	}
-	mut sorted := sel.compact(all_b, .allow_reorder) or {
-		sel.destroy()
-		free_slot(sel)
-		return err
-	}
-	sel.destroy()
-	free_slot(sel)
-	mut single := []columnar.Batch{cap: 1}
-	single << sorted
-	defer {
-		sorted.destroy()
-		if single.cap > 0 {
-			unsafe { (&array(&single)).free() }
-		}
-	}
-	chunked := chunk_batches(single, exec_cfg.batch_size)!
-	return chunked, ExecStats{
-		batches_in:        u64(inputs.len)
-		batches_out:       u64(chunked.len)
-		rows_in:           u64(n)
-		rows_out:          u64(n)
-		peak_memory_bytes: sort_mem
 	}
 }
 
@@ -1737,6 +1601,9 @@ pub fn (p &Plan) execute(mut ctx bctx.Context, cfg ExecConfig) !BatchCursor {
 		mut mp := unsafe { &Plan(p) }
 		mp.source_used = true
 	}
+	if p.nodes[p.root_idx].kind == .node_sort {
+		return exec_node_sort_cursor(mut ctx, p, &p.nodes[p.root_idx], cfg)
+	}
 	batches, st := exec_plan_node(mut ctx, p, p.root_idx, cfg)!
 	return BatchCursor{
 		batches:     batches
@@ -1751,7 +1618,10 @@ pub fn (p &Plan) execute(mut ctx bctx.Context, cfg ExecConfig) !BatchCursor {
 // collect executes plan and concatenates all output rows into a single columnar.Batch.
 pub fn (p &Plan) collect(mut ctx bctx.Context, cfg ExecConfig) !columnar.Batch {
 	mut cur := p.execute(mut ctx, cfg)!
-	mut out_s := alloc_slot[schema.Schema]()!
+	mut out_s := alloc_slot[schema.Schema]() or {
+		cur.destroy()
+		return err
+	}
 	unsafe {
 		*out_s = p.output_schema() or {
 			cur.destroy()
@@ -1789,11 +1659,77 @@ pub fn (mut c BatchCursor) next(mut ctx bctx.Context) !(columnar.Batch, bool) {
 	if !c.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized cursor')
 	}
-	if c.closed {
+	if c.closed || c.failed {
 		return errors.new_literal(err_closed, .closed, 'cursor is closed')
 	}
-	check_ctx_ready(&ctx)!
-	if c.eos || c.cursor_idx >= c.batches.len {
+	check_ctx_ready(&ctx) or {
+		if c.ext_sort != unsafe { nil } {
+			destroy_ext_sort_merge_state(mut c.ext_sort)
+			free_slot(c.ext_sort)
+			c.ext_sort = unsafe { nil }
+			c.failed = true
+		}
+		return err
+	}
+	if c.eos {
+		return columnar.Batch{}, false
+	}
+	if c.ext_sort != unsafe { nil } {
+		mut b, has := ext_sort_merge_next_batch(mut ctx, mut c.ext_sort, unsafe { nil },
+			c.ext_sort.batch_size, 0) or {
+			destroy_ext_sort_merge_state(mut c.ext_sort)
+			free_slot(c.ext_sort)
+			c.ext_sort = unsafe { nil }
+			c.failed = true
+			return err
+		}
+		if !has {
+			c.ext_sort.spill.close() or {
+				destroy_ext_sort_merge_state(mut c.ext_sort)
+				free_slot(c.ext_sort)
+				c.ext_sort = unsafe { nil }
+				c.failed = true
+				return err
+			}
+			destroy_ext_sort_merge_state(mut c.ext_sort)
+			free_slot(c.ext_sort)
+			c.ext_sort = unsafe { nil }
+			c.eos = true
+			return columnar.Batch{}, false
+		}
+		peak := if c.ext_sort.peak_mem > c.st.peak_memory_bytes {
+			c.ext_sort.peak_mem
+		} else {
+			c.st.peak_memory_bytes
+		}
+		c.st = ExecStats{
+			batches_in:        c.st.batches_in
+			batches_out:       c.st.batches_out + 1
+			rows_in:           c.st.rows_in
+			rows_out:          c.st.rows_out + u64(b.row_count())
+			peak_memory_bytes: peak
+			spilled_batches:   c.st.spilled_batches
+			spilled_bytes:     c.st.spilled_bytes
+			batches_evicted:   c.st.batches_evicted
+			batches_dropped:   c.st.batches_dropped
+		}
+		if c.ext_sort.done {
+			c.ext_sort.spill.close() or {
+				b.destroy()
+				destroy_ext_sort_merge_state(mut c.ext_sort)
+				free_slot(c.ext_sort)
+				c.ext_sort = unsafe { nil }
+				c.failed = true
+				return err
+			}
+			destroy_ext_sort_merge_state(mut c.ext_sort)
+			free_slot(c.ext_sort)
+			c.ext_sort = unsafe { nil }
+			c.eos = true
+		}
+		return b, true
+	}
+	if c.cursor_idx >= c.batches.len {
 		c.eos = true
 		return columnar.Batch{}, false
 	}
@@ -1820,6 +1756,11 @@ pub fn (c &BatchCursor) is_closed() bool {
 pub fn (mut c BatchCursor) close() {
 	if !c.initialized || c.closed {
 		return
+	}
+	if c.ext_sort != unsafe { nil } {
+		destroy_ext_sort_merge_state(mut c.ext_sort)
+		free_slot(c.ext_sort)
+		c.ext_sort = unsafe { nil }
 	}
 	free_batch_slice(mut c.batches)
 	c.batches = []columnar.Batch{}
