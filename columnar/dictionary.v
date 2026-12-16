@@ -708,8 +708,14 @@ fn string_vocab_fingerprint(col &StringColumn) u64 {
 		k1: u64(0xbb67ae8584caa73b)
 	})
 	mut acc := hb.hash_u64(u64(col.len()))
-	oaddr := col.offsets.address() or { return acc }
-	daddr := col.data.address() or { return acc }
+	oaddr := col.offsets.address() or {
+		errors.destroy_error(err)
+		return acc
+	}
+	daddr := col.data.address() or {
+		errors.destroy_error(err)
+		return acc
+	}
 	optr := unsafe { &i32(voidptr(oaddr)) }
 	dptr := unsafe { &u8(voidptr(daddr)) }
 	for i := 0; i < col.len(); i++ {
@@ -733,7 +739,10 @@ fn i64_vocab_fingerprint(col &Column[i64]) u64 {
 		k1: u64(0xa54ff53a5f1d36f1)
 	})
 	mut acc := hb.hash_u64(u64(col.len()))
-	daddr := col.data.address() or { return acc }
+	daddr := col.data.address() or {
+		errors.destroy_error(err)
+		return acc
+	}
 	dptr := unsafe { &i64(voidptr(daddr)) }
 	for i := 0; i < col.len(); i++ {
 		eh := hb.hash_i64(unsafe { dptr[i] })

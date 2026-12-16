@@ -79,6 +79,7 @@ static inline void query_arrow_release_schema(struct ArrowSchema* s) {
 	if (s != NULL && s->release != NULL) {
 		QueryArrowReleaseSchemaFn fn = s->release;
 		fn(s);
+		s->release = NULL;
 	}
 }
 
@@ -86,6 +87,7 @@ static inline void query_arrow_release_array(struct ArrowArray* a) {
 	if (a != NULL && a->release != NULL) {
 		QueryArrowReleaseArrayFn fn = a->release;
 		fn(a);
+		a->release = NULL;
 	}
 }
 
@@ -111,7 +113,7 @@ static inline void query_arrow_move_schema(
 	struct ArrowSchema* dst,
 	struct ArrowSchema* src
 ) {
-	if (dst == NULL || src == NULL) {
+	if (dst == NULL || src == NULL || dst == src) {
 		return;
 	}
 	*dst = *src;
@@ -123,7 +125,7 @@ static inline void query_arrow_move_array(
 	struct ArrowArray* dst,
 	struct ArrowArray* src
 ) {
-	if (dst == NULL || src == NULL) {
+	if (dst == NULL || src == NULL || dst == src) {
 		return;
 	}
 	*dst = *src;
@@ -131,8 +133,12 @@ static inline void query_arrow_move_array(
 	src->private_data = NULL;
 }
 
+static inline int32_t query_arrow_buffers_is_nil(const struct ArrowArray* a) {
+	return (a == NULL || a->buffers == NULL) ? 1 : 0;
+}
+
 static inline void** query_arrow_alloc_buffers(int64_t n) {
-	if (n <= 0) {
+	if (n <= 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / sizeof(const void*))) {
 		return NULL;
 	}
 	return (void**)calloc((size_t)n, sizeof(const void*));
@@ -159,7 +165,7 @@ static inline const void* query_arrow_buffer_at(const struct ArrowArray* a, int6
 }
 
 static inline struct ArrowSchema** query_arrow_alloc_schema_children(int64_t n) {
-	if (n <= 0) {
+	if (n <= 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / sizeof(struct ArrowSchema*))) {
 		return NULL;
 	}
 	return (struct ArrowSchema**)calloc((size_t)n, sizeof(struct ArrowSchema*));
@@ -186,7 +192,7 @@ static inline struct ArrowSchema* query_arrow_schema_child_at(
 }
 
 static inline struct ArrowArray** query_arrow_alloc_array_children(int64_t n) {
-	if (n <= 0) {
+	if (n <= 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / sizeof(struct ArrowArray*))) {
 		return NULL;
 	}
 	return (struct ArrowArray**)calloc((size_t)n, sizeof(struct ArrowArray*));
@@ -225,7 +231,7 @@ static inline void query_arrow_free(void* ptr) {
 }
 
 static inline char* query_arrow_alloc_cstr(const char* src, int64_t len) {
-	if (len < 0) {
+	if (len < 0 || (uint64_t)len >= (uint64_t)SIZE_MAX) {
 		return NULL;
 	}
 	char* dst = (char*)calloc((size_t)len + 1, 1);

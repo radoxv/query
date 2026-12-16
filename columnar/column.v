@@ -81,7 +81,7 @@ fn bitmap_byte_len(rows int) int {
 	if rows <= 0 {
 		return 1
 	}
-	return (rows + 7) / 8
+	return (rows - 1) / 8 + 1
 }
 
 @[inline]
@@ -1243,9 +1243,11 @@ pub fn (v StringColumnView) at(index int) !(TextSlice, bool) {
 	}
 	start := unsafe { v.offsets_ptr[index] }
 	end := unsafe { v.offsets_ptr[index + 1] }
+	slen := int(end - start)
+	ptr := if slen > 0 { unsafe { v.data_ptr + start } } else { unsafe { &u8(nil) } }
 	return TextSlice{
-		ptr:      unsafe { v.data_ptr + start }
-		byte_len: int(end - start)
+		ptr:      ptr
+		byte_len: slen
 		valid:    true
 	}, true
 }
@@ -1260,9 +1262,11 @@ pub fn (v StringColumnView) value(index int) ?TextSlice {
 	}
 	start := unsafe { v.offsets_ptr[index] }
 	end := unsafe { v.offsets_ptr[index + 1] }
+	slen := int(end - start)
+	ptr := if slen > 0 { unsafe { v.data_ptr + start } } else { unsafe { &u8(nil) } }
 	return TextSlice{
-		ptr:      unsafe { v.data_ptr + start }
-		byte_len: int(end - start)
+		ptr:      ptr
+		byte_len: slen
 		valid:    true
 	}
 }

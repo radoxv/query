@@ -290,7 +290,7 @@ fn spill_write_str(mut dst []u8, s string) {
 }
 
 fn spill_encode_column(batch &columnar.Batch, col_idx int, kind schema.FieldKind, rows int, mut payload []u8) ! {
-	bm_bytes := (rows + 7) / 8
+	bm_bytes := int((u64(rows) + 7) / 8)
 	spill_write_u32_le(mut payload, u32(bm_bytes))
 	bm_start := payload.len
 	for _ in 0 .. bm_bytes {
@@ -528,7 +528,7 @@ fn spill_compute_payload_size(batch &columnar.Batch, s &schema.Schema, rows int,
 	}
 	// magic(4) + ver(2) + rows(4) + cols(4) + str_len(4) + sname
 	mut total := spill_add_size(0, u64(18 + sname.len), max_payload)!
-	bm_len := u64((rows + 7) / 8)
+	bm_len := (u64(rows) + 7) / 8
 	for ci in 0 .. cols {
 		fv := s.field_at(ci)!
 		_ = spill_validate_field_kind(u8(fv.kind))!
@@ -884,8 +884,13 @@ fn spill_populate_column(mut bb columnar.BatchBuilder, ci int, col SpillDecodedC
 
 fn spill_parse_columns(payload []u8, mut pos &int, rows int, cols int, mut specs []schema.FieldSpec, mut decoded_cols []SpillDecodedCol) !int {
 	mut max_str_bytes := 1024
-	for _ in 0 .. cols {
+	mut prev_fid := u32(0)
+	for ci in 0 .. cols {
 		fid := spill_read_u32_le(payload, mut pos)!
+		if fid == 0 || (ci > 0 && fid <= prev_fid) {
+			return errors.new_literal(err_corrupt_spill, .corrupt, 'non-ascending or zero field id in spill')
+		}
+		prev_fid = fid
 		if payload.len - *pos < 2 {
 			return errors.new_literal(err_corrupt_spill, .corrupt, 'spill column header truncated')
 		}
@@ -901,7 +906,7 @@ fn spill_parse_columns(payload []u8, mut pos &int, rows int, cols int, mut specs
 			return errors.new_literal(err_corrupt_spill, .corrupt, 'empty field name in spill')
 		}
 		bm_len := spill_read_u32_le(payload, mut pos)!
-		expected_bm := u32((rows + 7) / 8)
+		expected_bm := u32((u64(rows) + 7) / 8)
 		if bm_len != expected_bm || u64(bm_len) > u64(payload.len - *pos) {
 			return errors.new_literal(err_corrupt_spill, .corrupt, 'invalid bitmap length in spill')
 		}
@@ -1108,7 +1113,7 @@ pub fn decode_batch_frame(frame []u8, max_frame_bytes u64, nan_policy columnar.N
 	unsafe {
 		*bb = columnar.new_batch_builder(s, columnar.BatchConfig{
 			max_rows:         max_rows_cfg
-			max_string_bytes: max_str_bytes + 64
+			max_string_bytes: u64(max_str_bytes)
 			nan_policy:       nan_policy
 		}) or {
 			free_slot(bb)

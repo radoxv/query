@@ -225,7 +225,7 @@ fn estimate_batch_logical_bytes(b &columnar.Batch, col_kinds []schema.FieldKind)
 	if rc == 0 {
 		return 0
 	}
-	vbytes := u64((rc + 7) / 8)
+	vbytes := (u64(rc) + 7) / 8
 	mut total := u64(0)
 	for ci in 0 .. col_kinds.len {
 		ck := col_kinds[ci]
@@ -449,33 +449,34 @@ fn spill_sorted_run_from_batches(mut ctx bctx.Context, mut run_batches []columna
 
 struct ExtSortMergeState {
 mut:
-	spill          SpillStore
-	owns_spill     bool
-	runs           []ExtSortRun
-	run_frame_pos  []int
-	active_batches []columnar.Batch
-	active_row     []int
-	active_rows    []int
-	active_has     []bool
-	key_views      []SortKeyView
-	out_views      []TopNOutColView
-	tree           []int
-	tree_leaves    int
-	k              int
-	n_keys         int
-	n_cols         int
-	keys           []SortKey
-	key_indices    []int
-	key_kinds      []schema.FieldKind
-	col_kinds      []schema.FieldKind
-	out_schema     schema.Schema
-	nan_col        columnar.NaNPolicy
-	has_varwidth   bool
-	batch_size     int
-	budget_bytes   u64
-	active_mem     u64
-	peak_mem       u64
-	done           bool
+	spill           SpillStore
+	owns_spill      bool
+	runs            []ExtSortRun
+	run_frame_pos   []int
+	active_batches  []columnar.Batch
+	active_row      []int
+	active_rows     []int
+	active_has      []bool
+	key_views       []SortKeyView
+	out_views       []TopNOutColView
+	tree            []int
+	tree_leaves     int
+	k               int
+	n_keys          int
+	n_cols          int
+	keys            []SortKey
+	key_indices     []int
+	key_kinds       []schema.FieldKind
+	col_kinds       []schema.FieldKind
+	out_schema      schema.Schema
+	nan_col         columnar.NaNPolicy
+	has_varwidth    bool
+	batch_size      int
+	budget_bytes    u64
+	max_chunk_bytes u64
+	active_mem      u64
+	peak_mem        u64
+	done            bool
 }
 
 fn destroy_ext_sort_merge_state(mut st ExtSortMergeState) {
@@ -590,6 +591,9 @@ fn ext_sort_load_next_chunk_for_run(mut st ExtSortMergeState, spill &SpillStore,
 		st.active_rows[run_idx] = b.row_count()
 		st.active_has[run_idx] = true
 		st.active_mem = next_active
+		if b_sz > st.max_chunk_bytes {
+			st.max_chunk_bytes = b_sz
+		}
 		if total_with_tree > st.peak_mem {
 			st.peak_mem = total_with_tree
 		}
@@ -607,7 +611,7 @@ fn ext_sort_load_next_chunk_for_run(mut st ExtSortMergeState, spill &SpillStore,
 	}
 }
 
-fn ext_sort_init_merge_state(spill SpillStore, owns_spill bool, spill_ref &SpillStore, mut runs []ExtSortRun, s &schema.Schema, keys []SortKey, key_indices []int, key_kinds []schema.FieldKind, col_kinds []schema.FieldKind, nan_col columnar.NaNPolicy, batch_size int, budget_bytes u64) !&ExtSortMergeState {
+fn ext_sort_init_merge_state(spill SpillStore, owns_spill bool, spill_ref &SpillStore, mut runs []ExtSortRun, s &schema.Schema, keys []SortKey, key_indices []int, key_kinds []schema.FieldKind, col_kinds []schema.FieldKind, nan_col columnar.NaNPolicy, batch_size int, budget_bytes u64, max_chunk_bytes u64) !&ExtSortMergeState {
 	k := runs.len
 	mut m := 1
 	for m < k {
@@ -638,6 +642,7 @@ fn ext_sort_init_merge_state(spill SpillStore, owns_spill bool, spill_ref &Spill
 	st.nan_col = nan_col
 	st.batch_size = batch_size
 	st.budget_bytes = budget_bytes
+	st.max_chunk_bytes = max_chunk_bytes
 	st.out_schema = clone_schema_exact(s)!
 	st.keys = clone_sort_keys_owned(keys)
 	st.key_indices = []int{len: key_indices.len, cap: key_indices.len}
@@ -710,7 +715,7 @@ fn ext_sort_estimate_out_batch_bytes(col_kinds []schema.FieldKind, rows int, var
 	if rows <= 0 {
 		return 0
 	}
-	vbytes := u64((rows + 7) / 8)
+	vbytes := (u64(rows) + 7) / 8
 	mut fixed := u64(0)
 	for ck in col_kinds {
 		if ck == .bool_t {
@@ -724,6 +729,24 @@ fn ext_sort_estimate_out_batch_bytes(col_kinds []schema.FieldKind, rows int, var
 		}
 	}
 	return checked_add_u64(fixed, var_bytes)
+}
+
+fn ext_sort_worst_active_mem(st &ExtSortMergeState) !u64 {
+	mut total := u64(0)
+	for ri := 0; ri < st.k; ri++ {
+		if !st.active_has[ri] {
+			continue
+		}
+		cur_sz := st.active_batches[ri].size_bytes()
+		has_more := st.run_frame_pos[ri] < st.runs[ri].frame_ids.len
+		run_max := if has_more && st.max_chunk_bytes > cur_sz {
+			st.max_chunk_bytes
+		} else {
+			cur_sz
+		}
+		total = checked_add_u64(total, run_max)!
+	}
+	return if total > st.active_mem { total } else { st.active_mem }
 }
 
 fn ext_sort_merge_next_batch(mut ctx bctx.Context, mut st ExtSortMergeState, spill_override &SpillStore, max_rows_out int, max_out_bytes u64) !(columnar.Batch, bool) {
@@ -743,7 +766,13 @@ fn ext_sort_merge_next_batch(mut ctx bctx.Context, mut st ExtSortMergeState, spi
 	if base_mem >= st.budget_bytes {
 		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'external sort merge working memory exceeds memory_budget_bytes')
 	}
-	mut rem_budget := st.budget_bytes - base_mem
+	worst_active := ext_sort_worst_active_mem(st)!
+	worst_base := checked_add_u64(worst_active, tree_bytes)!
+	mut rem_budget := if worst_base < st.budget_bytes {
+		st.budget_bytes - worst_base
+	} else {
+		st.budget_bytes - base_mem
+	}
 	if max_out_bytes > 0 && max_out_bytes < rem_budget {
 		rem_budget = max_out_bytes
 	}
@@ -813,6 +842,7 @@ fn ext_sort_merge_next_batch(mut ctx bctx.Context, mut st ExtSortMergeState, spi
 
 	mut emitted := 0
 	mut used_var_bytes := u64(0)
+	mut cur_worst_active := worst_active
 	for emitted < eff_max_rows {
 		if (emitted & 1023) == 0 && emitted > 0 {
 			check_ctx_ready(&ctx)!
@@ -833,7 +863,7 @@ fn ext_sort_merge_next_batch(mut ctx bctx.Context, mut st ExtSortMergeState, spi
 			if max_out_bytes > 0 && cand_out > max_out_bytes {
 				break
 			}
-			cand_tot := checked_add_u64(checked_add_u64(st.active_mem, tree_bytes)!,
+			cand_tot := checked_add_u64(checked_add_u64(cur_worst_active, tree_bytes)!,
 				cand_out)!
 			if cand_tot > st.budget_bytes {
 				break
@@ -848,6 +878,7 @@ fn ext_sort_merge_next_batch(mut ctx bctx.Context, mut st ExtSortMergeState, spi
 		st.active_row[w]++
 		if st.active_row[w] >= st.active_rows[w] {
 			ext_sort_load_next_chunk_for_run(mut st, spill_ptr, w)!
+			cur_worst_active = ext_sort_worst_active_mem(st)!
 		}
 		// Replay path from leaf w up to root tree[1] in O(log2(K)) comparisons.
 		mut p := (st.tree_leaves + w) >> 1
@@ -960,7 +991,7 @@ fn reduce_runs_multipass(mut ctx bctx.Context, mut cur_spill SpillStore, mut cur
 			group_owned = false
 			mut mstate := ext_sort_init_merge_state(SpillStore{}, false, &cur_spill,
 				mut group_runs, s, keys, key_indices, key_kinds, col_kinds, nan_col, chunk_rows,
-				exec_cfg.memory_budget_bytes)!
+				exec_cfg.memory_budget_bytes, unsafe { *max_chunk_bytes })!
 			mut out_fids := []int{cap: 8}
 			mut m_ok := false
 			defer {
@@ -1512,7 +1543,7 @@ fn exec_sort_feed(mut ctx bctx.Context, mut feed SortInputFeed, in_schema &schem
 	runs = []ExtSortRun{}
 	mut mstate := ext_sort_init_merge_state(final_spill, true, unsafe { nil }, mut final_runs,
 		effective_schema, keys, key_indices, key_kinds, col_kinds, nan_col, out_chunk_rows,
-		exec_cfg.memory_budget_bytes)!
+		exec_cfg.memory_budget_bytes, max_chunk_bytes)!
 	if mstate.peak_mem > peak_mem {
 		peak_mem = mstate.peak_mem
 	}

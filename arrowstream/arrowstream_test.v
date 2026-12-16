@@ -476,3 +476,157 @@ fn test_arrowstream_concurrent_tsan() ! {
 	}
 	threads.wait()
 }
+
+struct StickyStreamReleaseState {
+mut:
+	release_calls int
+	next_calls    int
+	arr_released  int
+	sch           schema.Schema
+	valid_batch   columnar.Batch
+}
+
+fn sticky_stream_get_schema(s &C.ArrowArrayStream, out &C.ArrowSchema) i32 {
+	mut st := unsafe { &StickyStreamReleaseState(s.private_data) }
+	mut mout := unsafe { out }
+	columnar.export_arrow_schema_into(&st.sch, mut mout) or {
+		errors.destroy_error(err)
+		return i32(5)
+	}
+	return i32(0)
+}
+
+struct WrappedMalformedArr {
+mut:
+	st    &StickyStreamReleaseState = unsafe { nil }
+	inner C.ArrowArray
+}
+
+fn sticky_stream_malformed_arr_release(a &C.ArrowArray) {
+	if a != unsafe { nil } && a.private_data != unsafe { nil } {
+		mut w := unsafe { &WrappedMalformedArr(a.private_data) }
+		if w.st != unsafe { nil } {
+			w.st.arr_released++
+		}
+		mut inner_ptr := &w.inner
+		columnar.release_arrow_array(mut inner_ptr)
+		unsafe { C.query_arrow_stream_free(voidptr(w)) }
+		mut ma := unsafe { a }
+		ma.private_data = unsafe { nil }
+	}
+	// Deliberately omits clearing a.release to test consumer double-release guard.
+}
+
+fn sticky_stream_get_next_malformed(s &C.ArrowArrayStream, out &C.ArrowArray) i32 {
+	mut st := unsafe { &StickyStreamReleaseState(s.private_data) }
+	st.next_calls++
+	// Build a 100% valid ArrowArray matching schema, then mutate ONLY null_count = -2
+	// so ONLY the parent null_count < -1 ABI check triggers err_arrow_abi.
+	raw_w := unsafe { C.query_arrow_stream_alloc_block(uint(sizeof(WrappedMalformedArr))) }
+	if raw_w == unsafe { nil } {
+		return i32(12)
+	}
+	mut w := unsafe { &WrappedMalformedArr(raw_w) }
+	w.st = st
+	mut inner_ptr := &w.inner
+	columnar.export_arrow_array_into(&st.valid_batch, mut inner_ptr) or {
+		unsafe { C.query_arrow_stream_free(raw_w) }
+		errors.destroy_error(err)
+		return i32(5)
+	}
+	mut mout := unsafe { out }
+	unsafe {
+		*mout = w.inner
+	}
+	mout.null_count = -2
+	mout.private_data = raw_w
+	C.query_arrow_set_array_release(mout, sticky_stream_malformed_arr_release)
+	return i32(0)
+}
+
+fn sticky_stream_get_last_error(s &C.ArrowArrayStream) &char {
+	_ = s
+	return unsafe { nil }
+}
+
+fn sticky_stream_release_no_clear(s &C.ArrowArrayStream) {
+	if s != unsafe { nil } && s.private_data != unsafe { nil } {
+		mut st := unsafe { &StickyStreamReleaseState(s.private_data) }
+		st.release_calls++
+	}
+	// Deliberately omits s.release = NULL to test double-release prevention.
+}
+
+fn test_hardening_arrowstream_double_release_and_malformed_next() ! {
+	mut s := as_make_custom_schema()!
+	defer {
+		s.destroy()
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+
+	// 1) Self-move on ArrowArrayStream must not wipe release, and sticky foreign release must run once.
+	mut st1 := StickyStreamReleaseState{
+		sch: clone_schema_local(&s)!
+	}
+	defer {
+		st1.sch.destroy()
+	}
+	mut raw1 := C.ArrowArrayStream{}
+	C.query_arrow_stream_set_callbacks(&raw1, sticky_stream_get_schema, sticky_stream_get_next_malformed,
+		sticky_stream_get_last_error, sticky_stream_release_no_clear, voidptr(&st1))
+	C.query_arrow_stream_move(&raw1, &raw1)
+	assert C.query_arrow_stream_is_released(&raw1) == 0
+
+	mut raw1_ptr := &raw1
+	mut exp1 := adopt_raw_arrow_stream(mut raw1_ptr)!
+	assert C.query_arrow_stream_is_released(&raw1) != 0
+	exp1.release()
+	exp1.release()
+	exp1.destroy()
+	assert exp1.is_released()
+	assert st1.release_calls == 1
+
+	// 2) Foreign stream yielding otherwise-valid ArrowArray with ONLY null_count = -2 fails closed
+	// with err_arrow_abi, releases malformed array & stream exactly once, and leaves reader sticky closed.
+	mut st2 := StickyStreamReleaseState{
+		sch:         clone_schema_local(&s)!
+		valid_batch: as_make_batch(&s, 0, 2)!
+	}
+	defer {
+		st2.valid_batch.destroy()
+		st2.sch.destroy()
+	}
+	mut raw2 := C.ArrowArrayStream{}
+	C.query_arrow_stream_set_callbacks(&raw2, sticky_stream_get_schema, sticky_stream_get_next_malformed,
+		sticky_stream_get_last_error, sticky_stream_release_no_clear, voidptr(&st2))
+	mut raw2_ptr := &raw2
+	mut rdr := import_arrow_stream(mut raw2_ptr, as_import_cfg(.copy, .preserve_required))!
+	defer {
+		rdr.destroy()
+	}
+	if mut pb := rdr.next(mut ctx) {
+		pb.batch.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == columnar.err_arrow_abi
+		errors.destroy_error(err)
+	}
+	assert st2.next_calls == 1
+	assert st2.arr_released == 1
+	assert st2.release_calls == 1
+	// Subsequent next() must fail with sticky err_closed without re-invoking get_next or release.
+	if mut pb2 := rdr.next(mut ctx) {
+		pb2.batch.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+	rdr.close()
+	rdr.destroy()
+	assert st2.next_calls == 1
+	assert st2.release_calls == 1
+}

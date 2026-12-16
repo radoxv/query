@@ -913,7 +913,11 @@ pub fn (b &Batch) string_column_at(col_idx int) !StringColumnView {
 		count_nulls_in_range(blk.valid_ptr, total_off, b.rows)
 	}
 	return StringColumnView{
-		offsets_ptr: unsafe { blk.offsets_ptr + total_off }
+		offsets_ptr: if b.rows > 0 && blk.offsets_ptr != unsafe { nil } {
+			unsafe { blk.offsets_ptr + total_off }
+		} else {
+			unsafe { &i32(nil) }
+		}
 		data_ptr:    unsafe { &u8(blk.data_ptr) }
 		valid_ptr:   blk.valid_ptr
 		row_offset:  total_off
@@ -953,7 +957,11 @@ pub fn (b &Batch) bytes_column_at(col_idx int) !BytesColumnView {
 		count_nulls_in_range(blk.valid_ptr, total_off, b.rows)
 	}
 	return BytesColumnView{
-		offsets_ptr: unsafe { blk.offsets_ptr + total_off }
+		offsets_ptr: if b.rows > 0 && blk.offsets_ptr != unsafe { nil } {
+			unsafe { blk.offsets_ptr + total_off }
+		} else {
+			unsafe { &i32(nil) }
+		}
 		data_ptr:    unsafe { &u8(blk.data_ptr) }
 		valid_ptr:   blk.valid_ptr
 		row_offset:  total_off

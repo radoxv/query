@@ -157,6 +157,9 @@ fn parse_arrow_field_id_metadata(meta &char, max_pairs int, max_bytes int) !Pars
 			found: false
 		}
 	}
+	if i64(n_pairs) > (i64(max_bytes) - 4) / 8 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'arrow metadata exceeds max_metadata_bytes')
+	}
 	mut seen := []MetaKeySpan{cap: int(n_pairs)}
 	defer {
 		if seen.cap > 0 {
@@ -266,6 +269,9 @@ pub fn decode_arrow_field_id_metadata(buf []u8, max_pairs int, max_bytes int) !(
 	}
 	if int(n_pairs) > max_pairs {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'arrow metadata pair count exceeds max_metadata_pairs')
+	}
+	if i64(n_pairs) > (i64(buf.len) - 4) / 8 {
+		return errors.new_literal(err_arrow_abi, .corrupt, 'truncated arrow metadata entries')
 	}
 	mut off := i64(4)
 	limit64 := i64(buf.len)

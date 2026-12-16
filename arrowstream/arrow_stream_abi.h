@@ -116,6 +116,7 @@ static inline void query_arrow_stream_release(struct ArrowArrayStream* s) {
 	if (s != NULL && s->release != NULL) {
 		QueryArrowStreamReleaseFn fn = s->release;
 		fn(s);
+		s->release = NULL;
 	}
 }
 
@@ -123,7 +124,7 @@ static inline void query_arrow_stream_move(
 	struct ArrowArrayStream* dst,
 	struct ArrowArrayStream* src
 ) {
-	if (dst == NULL || src == NULL) {
+	if (dst == NULL || src == NULL || dst == src) {
 		return;
 	}
 	*dst = *src;
@@ -195,7 +196,7 @@ static inline void query_arrow_stream_free(void* ptr) {
 }
 
 static inline char* query_arrow_stream_alloc_cstr(const char* src, int64_t len) {
-	if (len < 0) {
+	if (len < 0 || (uint64_t)len >= (uint64_t)SIZE_MAX) {
 		return NULL;
 	}
 	char* dst = (char*)calloc((size_t)len + 1, 1);
@@ -213,7 +214,7 @@ static inline void query_arrow_stream_move_schema(
 	struct ArrowSchema* dst,
 	struct ArrowSchema* src
 ) {
-	if (dst == NULL || src == NULL) {
+	if (dst == NULL || src == NULL || dst == src) {
 		return;
 	}
 	*dst = *src;
