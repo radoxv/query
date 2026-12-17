@@ -11,7 +11,7 @@
 ## 1. Error Codes & Constants
 
 ```v
-pub const version = '0.3.0'
+pub const version = '0.3.1'
 pub type RecordBatch = columnar.Batch
 
 pub const err_invalid_config         = 72001 // .invalid_input

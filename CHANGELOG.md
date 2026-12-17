@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/query` are documented in this file.
 
-## [Unreleased]
-
+## 0.3.1
 ### Fixed
 
 - **Arrow C Data & Stream ABI defensive hardening (`columnar/arrow_abi.h`,
