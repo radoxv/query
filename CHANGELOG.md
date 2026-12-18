@@ -5,6 +5,8 @@ All notable changes to `radoxv/query` are documented in this file.
 ## [Unreleased]
 
 
+
+- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 - **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage).
 - Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
 
