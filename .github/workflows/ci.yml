@@ -17,7 +17,7 @@ jobs:
   ci:
     uses: radoxv/.github/.github/workflows/v-library-ci.yml@4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2 # v1.0.6
     with:
-      v_deps: 'radoxv/base@v0.3.1:base,radoxv/collections@v0.3.1:collections,radoxv/memory@v0.3.2:memory,radoxv/kernels@v0.4.2:kernels,radoxv/codec@v0.3.1:codec,radoxv/tasks@v0.3.1:tasks,radoxv/storage@v0.2.1:storage,radoxv/flow@v0.3.1:flow'
+      v_deps: 'radoxv/base@v0.3.1:base,radoxv/collections@v0.3.1:collections,radoxv/memory@v0.3.2:memory,radoxv/kernels@v0.4.2:kernels,radoxv/codec@v0.3.1:codec,radoxv/tasks@v0.3.1:tasks,radoxv/storage@v0.2.2:storage,radoxv/flow@v0.3.1:flow'
       run_ext_probe: true
       run_lsan: true
       run_tsan: true
