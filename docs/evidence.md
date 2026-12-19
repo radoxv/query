@@ -1,7 +1,13 @@
-# Evidence and reproducibility
+# Evidence & Reproducibility — `radoxv/query`
 
-`tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per invocation. Resolved views, proof shards, native output, toolchain/commit metadata and exit code remain there on success or failure. Do not mix shards across invocations. Export an immutable archive with run ID, source/contract digests, configuration, target, seed and provenance; do not treat local logs as independently trusted evidence. Logs can contain confidential inputs: redact, restrict access and configure retention before uploading. Suggested initial retention 14 days for PR runs and longer for release records as required by policy. No automated deletion or artifact upload is enabled in the starter.
+## Local & CI Evidence
 
-For authenticated DRIFT CLI installation, use upstream release verification (signature/provenance and trust root), then write the verified **executable** SHA-256 as one hexadecimal digest in `tools/drift/cli.sha256`. This digest is platform-specific; a trusted multi-platform runner needs an owner-managed per-platform policy. The script checks the local executable and version before execution; it does not authenticate the initial digest. Never derive the trusted digest from an unverified download. Keep lock, scripts, policy and approvals in the owner-controlled perimeter. Avoid placing private signing keys in repositories or untrusted CI. See upstream governance for trusted workflow and independent black-box acceptance.
+- `tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per invocation with resolved contract views, observation shards, toolchain metadata, commit SHA, and exit status.
+- Never mix or reuse stale shards across commits or fabricate observations.
+- Verify vendored bridge integrity via `make bridge-provenance` (`sha256sum -c tools/drift/bridges/drift_v/PROVENANCE.sha256`).
+- Run the repository verification targets (`make check` or individual `make` gates) and attach the current HEAD output to PRs and release handoffs.
 
-`bash tools/drift/run-drift.sh pilot` uses the ordinary local gate. `bash tools/drift/run-drift.sh release` requests the explicit upstream release phase. Neither establishes trusted workflow provenance or independently observed acceptance by itself. Required domain receipts must be configured and provided through upstream interfaces; missing evidence is a blocker, not a waiver.
+## Claim Integrity
+
+- Passing checks prove only the exercised cases, fixtures, and platforms; missing evidence is a blocker, not a waiver.
+- Release closeout and scoped completion claims should be verified against current HEAD Git, CI, and DRIFT receipts (for example with [Assertide](https://github.com/rad-ox/assertide), which carries no approval authority).
