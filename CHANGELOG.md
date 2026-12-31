@@ -4,6 +4,8 @@ All notable changes to `radoxv/query` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.3
+
 - Use flat hash buckets for joins and keyed aggregation, and a shared key arena for composite joins, preserving match and group order.
 - Charge general-key join arenas against `memory_budget_bytes`; tight `.forbid_spill` budgets may need more headroom.
 - Require 60% line coverage per production file on Linux and add typed filter, dictionary boundary, and checked arithmetic tests.
