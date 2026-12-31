@@ -546,12 +546,54 @@ fn build_join_output_batch_views(l_views []TopNOutColView, r_views []TopNOutColV
 	return res
 }
 
-fn join_single_partition_opts(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, enable_bloom bool) !([]columnar.Batch, u64) {
-	return join_single_partition_impl(mut ctx, left, right, cfg, out_schema, sem, exec_cfg,
-		enable_bloom, unsafe { &bool(nil) })
+fn join_bucket_count(rows int, row_bytes u64) int {
+	// Fit the flat heads inside the existing per-row build allowance.
+	slots := (u64(rows) * (16 - row_bytes) + 64 - u64(sizeof(int))) / u64(sizeof(i32))
+	mut cap := 1
+	for cap < rows && cap < (1 << 24) && u64(cap) * 2 <= slots {
+		cap <<= 1
+	}
+	return cap
 }
 
-fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, enable_bloom bool, ext_r_matched &bool) !([]columnar.Batch, u64) {
+fn join_build_base_bytes(right &columnar.Batch) u64 {
+	return right.size_bytes() + u64(right.row_count()) * 16 + 64
+}
+
+fn append_join_key(mut arena []u8, key []u8, limit u64) ! {
+	max_cap := int(if limit < u64(max_int) { limit } else { u64(max_int) })
+	if key.len > max_cap - arena.len {
+		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'join key arena exceeds memory budget')
+	}
+	end := arena.len + key.len
+	if end > arena.cap {
+		doubled := if arena.cap <= max_cap / 2 { arena.cap * 2 } else { max_cap }
+		cap := if end > doubled { end } else { doubled }
+		mut grown := []u8{len: arena.len, cap: cap}
+		if arena.len > 0 {
+			unsafe {
+				vmemcpy(grown.data, arena.data, arena.len)
+				arena.free()
+			}
+		}
+		unsafe { arena = grown }
+	}
+	if key.len > 0 {
+		unsafe {
+			vmemcpy(&u8(arena.data) + arena.len, key.data, key.len)
+			arena.len = end
+		}
+	}
+}
+
+fn mark_join_built(build_ready &bool) {
+	if build_ready != unsafe { nil } {
+		mut ready := unsafe { build_ready }
+		unsafe { *ready = true }
+	}
+}
+
+fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, enable_bloom bool, ext_r_matched &bool, build_ready &bool) !([]columnar.Batch, u64) {
 	check_ctx_ready(&ctx)!
 	mut ls := alloc_slot[schema.Schema]()!
 	unsafe {
@@ -578,12 +620,12 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 
 	lrows := left.row_count()
 	rrows := right.row_count()
-	if lrows > max_i32 || rrows > max_i32 {
+	if lrows > max_i32 || rrows > max_i32 || rrows == max_int {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join partition exceeds i32 row index')
 	}
 
 	// Account build-side memory against exec_cfg.memory_budget_bytes.
-	base_build_mem := right.size_bytes() + u64(rrows) * 16 + 64
+	base_build_mem := join_build_base_bytes(right)
 	if base_build_mem > exec_cfg.memory_budget_bytes {
 		return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'join build side exceeds memory budget')
 	}
@@ -599,7 +641,7 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 			bloom_bytes = cand_bytes
 		}
 	}
-	build_mem := base_build_mem + bloom_bytes
+	mut build_mem := base_build_mem + bloom_bytes
 
 	mut l_key_views := []AggColView{cap: cfg.on_left.len}
 	mut r_key_views := []AggColView{cap: cfg.on_right.len}
@@ -636,18 +678,14 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 	}
 
 	hb := hash.new_hash_builder(exec_cfg.hash_seed)
-	mut map_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
-		initial_cap:  16
-		max_cap:      1 << 24
-		max_load_num: 3
-		max_load_den: 4
-		seed:         exec_cfg.hash_seed
-	}, hash.hash_u64_key, hash.eq_u64) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map init failed')
-	}
+	single_int_key := cfg.on_left.len == 1 && l_key_views[0].kind in [.i32_t, .i64_t, .u64_t]
+	track_right := cfg.kind in [.right_outer, .full_outer]
+	payload_bytes := if single_int_key { sizeof(u64) + sizeof(bool) } else { sizeof(int) }
+	match_bytes := if track_right { sizeof(bool) } else { 0 }
+	mut buckets := []i32{len: join_bucket_count(rrows, u64(sizeof(i32) + payload_bytes + match_bytes)), init: -1}
+	mask := u64(buckets.len - 1)
 	defer {
-		map_buckets.destroy()
+		unsafe { buckets.free() }
 	}
 
 	mut bf := new_join_bloom_filter(bloom_words)
@@ -655,8 +693,8 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 		bf.destroy()
 	}
 
-	mut r_next := []int{len: rrows, init: -1}
-	mut r_matched := []bool{len: rrows, init: false}
+	mut r_next := []i32{len: rrows, init: -1}
+	mut r_matched := if track_right { []bool{len: rrows} } else { []bool{} }
 	defer {
 		if r_next.cap > 0 {
 			unsafe { r_next.free() }
@@ -673,12 +711,10 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 		}
 	}
 
-	single_int_key := cfg.on_left.len == 1 && l_key_views[0].kind in [.i32_t, .i64_t, .u64_t]
 	if single_int_key {
 		ikind := l_key_views[0].kind
 		mut r_ik := []u64{len: rrows, cap: rrows}
 		mut r_is_null := []bool{len: rrows, cap: rrows}
-		mut r_matchable := []bool{len: rrows, cap: rrows}
 		defer {
 			if r_ik.cap > 0 {
 				unsafe { r_ik.free() }
@@ -686,15 +722,11 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 			if r_is_null.cap > 0 {
 				unsafe { r_is_null.free() }
 			}
-			if r_matchable.cap > 0 {
-				unsafe { r_matchable.free() }
-			}
 		}
 		null_eq := cfg.null_match == .null_equals_null
 		null_hash := hb.hash_u64(u64(0)) ^ u64(0x517cc1b727220a95)
 		use_bloom_build := bf.valid
-		// Reverse build loop prepends to bucket head, preserving exact ascending duplicate order
-		// without needing a second r_tail_map HashMap.
+		// Prepending in reverse row order keeps matches in ascending build-side order.
 		for rr := rrows - 1; rr >= 0; rr-- {
 			mut valid := false
 			mut kval := u64(0)
@@ -717,21 +749,17 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 			if !valid && !null_eq {
 				continue
 			}
-			r_matchable[rr] = true
 			r_is_null[rr] = !valid
 			r_ik[rr] = kval
 			h := if valid { hb.hash_u64(kval) } else { null_hash }
 			if use_bloom_build {
 				bf.add(h)
 			}
-			if head := map_buckets.get(h) {
-				r_next[rr] = head
-			}
-			map_buckets.set(h, rr) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map full')
-			}
+			slot := int(h & mask)
+			r_next[rr] = buckets[slot]
+			buckets[slot] = i32(rr)
 		}
+		mark_join_built(build_ready)
 
 		mut active_bloom := bf.valid
 		mut bloom_sampled := 0
@@ -775,12 +803,12 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 					}
 				}
 				if probe_map {
-					if head := map_buckets.get(h) {
+					head := int(buckets[int(h & mask)])
+					if head >= 0 {
 						mut cur := head
 						mut stop_probe := false
 						for cur >= 0 && !stop_probe {
-							if r_matchable[cur] && r_is_null[cur] == !valid
-								&& (!valid || r_ik[cur] == kval) {
+							if r_is_null[cur] == !valid && (!valid || r_ik[cur] == kval) {
 								match_count++
 								match cfg.kind {
 									.inner, .left_outer {
@@ -809,7 +837,7 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 									.unset {}
 								}
 							}
-							cur = r_next[cur]
+							cur = int(r_next[cur])
 						}
 					}
 				}
@@ -824,52 +852,52 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 			}
 		}
 	} else {
-		mut r_keys := [][]u8{len: rrows}
-		mut r_matchable := []bool{len: rrows, init: false}
+		mut r_key_arena := []u8{}
+		mut r_key_offs := []int{len: rrows + 1}
 		mut key_buf := []u8{cap: 64}
 		defer {
-			for i in 0 .. r_keys.len {
-				if r_keys[i].cap > 0 {
-					unsafe { r_keys[i].free() }
-				}
+			if r_key_arena.cap > 0 {
+				unsafe { r_key_arena.free() }
 			}
-			if r_keys.cap > 0 {
-				unsafe { (&array(&r_keys)).free() }
-			}
-			if r_matchable.cap > 0 {
-				unsafe { r_matchable.free() }
-			}
+			unsafe { r_key_offs.free() }
 			if key_buf.cap > 0 {
 				unsafe { key_buf.free() }
 			}
 		}
 
 		use_bloom_build := bf.valid
+		arena_limit := exec_cfg.memory_budget_bytes - build_mem
 		for rr := rrows - 1; rr >= 0; rr-- {
 			mut m := false
 			encode_join_key_views_into(r_key_views, rr, sem, cfg.null_match, mut key_buf,
 				mut &m)!
-			r_matchable[rr] = m
+			if m {
+				append_join_key(mut r_key_arena, key_buf, arena_limit)!
+			}
+			r_key_offs[rr] = r_key_arena.len
 			if !m {
 				continue
 			}
-			mut kb := []u8{len: key_buf.len, cap: key_buf.len}
-			for bi in 0 .. key_buf.len {
-				kb[bi] = key_buf[bi]
-			}
-			r_keys[rr] = kb
 			h := hb.hash_bytes(key_buf)
 			if use_bloom_build {
 				bf.add(h)
 			}
-			if head := map_buckets.get(h) {
-				r_next[rr] = head
-			}
-			map_buckets.set(h, rr) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'join hash map full')
+			// Radix scatter consumes the low bits; use disjoint bits within a partition.
+			slot := int((h >> 32) & mask)
+			r_next[rr] = buckets[slot]
+			buckets[slot] = i32(rr)
+		}
+		// Near the budget ceiling, return spare arena capacity to the pair allowance.
+		if u64(r_key_arena.cap) > arena_limit / 2 && r_key_arena.cap > r_key_arena.len {
+			mut packed := []u8{len: r_key_arena.len}
+			unsafe {
+				vmemcpy(packed.data, r_key_arena.data, packed.len)
+				r_key_arena.free()
+				r_key_arena = packed
 			}
 		}
+		build_mem += u64(r_key_arena.cap)
+		mark_join_built(build_ready)
 
 		mut active_bloom := bf.valid
 		mut bloom_sampled := 0
@@ -898,11 +926,14 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 					}
 				}
 				if probe_map {
-					if head := map_buckets.get(h) {
+					head := int(buckets[int((h >> 32) & mask)])
+					if head >= 0 {
 						mut cur := head
 						mut stop_probe := false
 						for cur >= 0 && !stop_probe {
-							if r_matchable[cur] && r_keys[cur] == key_buf {
+							start := r_key_offs[cur + 1]
+							if r_key_offs[cur] - start == key_buf.len
+								&& unsafe { vmemcmp(&u8(r_key_arena.data) + start, key_buf.data, key_buf.len) == 0 } {
 								match_count++
 								match cfg.kind {
 									.inner, .left_outer {
@@ -931,7 +962,7 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 									.unset {}
 								}
 							}
-							cur = r_next[cur]
+							cur = int(r_next[cur])
 						}
 					}
 				}
@@ -947,7 +978,7 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 		}
 	}
 
-	if cfg.kind in [.right_outer, .full_outer] {
+	if track_right {
 		if ext_r_matched != unsafe { nil } {
 			mut ep := unsafe { ext_r_matched }
 			for rr in 0 .. rrows {
@@ -1019,18 +1050,18 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 	return out_batches, build_mem + pairs_mem
 }
 
-fn join_single_partition(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig) !([]columnar.Batch, u64) {
-	return join_single_partition_opts(mut ctx, left, right, cfg, out_schema, sem, exec_cfg,
-		true) or {
+fn join_single_partition(mut ctx bctx.Context, left &columnar.Batch, right &columnar.Batch, cfg JoinConfig, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, build_ready &bool) !([]columnar.Batch, u64) {
+	return join_single_partition_impl(mut ctx, left, right, cfg, out_schema, sem, exec_cfg,
+		true, unsafe { &bool(nil) }, build_ready) or {
 		// If optional Bloom memory pushed a borderline join over memory_budget_bytes,
 		// retry once without Bloom so Bloom never causes a previously valid join to fail or spill.
 		if errors.code_of(err) == err_memory_budget_exceeded && right.row_count() >= 64
 			&& left.row_count() >= 64 {
-			base_build := right.size_bytes() + u64(right.row_count()) * 16 + 64
+			base_build := join_build_base_bytes(right)
 			if base_build <= exec_cfg.memory_budget_bytes {
 				errors.destroy_error(err)
-				return join_single_partition_opts(mut ctx, left, right, cfg, out_schema,
-					sem, exec_cfg, false)
+				return join_single_partition_impl(mut ctx, left, right, cfg, out_schema,
+					sem, exec_cfg, false, unsafe { &bool(nil) }, build_ready)
 			}
 		}
 		return err
@@ -1505,7 +1536,7 @@ fn probe_chunked_left_against_right(mut ctx bctx.Context, left &columnar.Batch, 
 			}
 		}
 		part_batches, pmem := join_single_partition_impl(mut ctx, l_slice, right, cfg,
-			out_schema, sem, exec_cfg, true, ext_ptr) or {
+			out_schema, sem, exec_cfg, false, ext_ptr, unsafe { &bool(nil) }) or {
 			l_slice.destroy()
 			free_slot(l_slice)
 			if errors.code_of(err) == err_memory_budget_exceeded && take > 1 {
@@ -1678,8 +1709,9 @@ fn join_radix_spilled(mut ctx bctx.Context, left &columnar.Batch, right &columna
 			}
 		}
 		mut handled := false
+		mut build_ready := false
 		if part_batches, pmem := join_single_partition(mut ctx, lb, rb, cfg, out_schema,
-			sem, exec_cfg)
+			sem, exec_cfg, &build_ready)
 		{
 			if pmem > peak_mem {
 				peak_mem = pmem
@@ -1702,8 +1734,8 @@ fn join_radix_spilled(mut ctx bctx.Context, left &columnar.Batch, right &columna
 			errors.destroy_error(err)
 		}
 		if !handled {
-			rb_build_mem := rb.size_bytes() + u64(rb.row_count()) * 16 + 64
-			if rb_build_mem <= exec_cfg.memory_budget_bytes && lb.row_count() > 1 {
+			// Probe chunking reduces pair storage, not the build-side table or arena.
+			if build_ready && lb.row_count() > 1 {
 				pmem := probe_chunked_left_against_right(mut ctx, lb, rb, left_kinds,
 					right_kinds, cfg, out_schema, sem, exec_cfg, mut out_batches) or {
 					lb.destroy()
@@ -1808,7 +1840,7 @@ fn exec_hash_join(mut ctx bctx.Context, left_batches []columnar.Batch, ls &schem
 	rows_in := u64(left.row_count() + right.row_count())
 	batches_in := u64(left_batches.len + right_batches.len)
 
-	build_mem := right.size_bytes() + u64(right.row_count()) * 16 + 64
+	build_mem := join_build_base_bytes(right)
 	if build_mem > exec_cfg.memory_budget_bytes {
 		if exec_cfg.spill_policy == .forbid_spill {
 			return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'join build side exceeds memory budget')
@@ -1831,7 +1863,7 @@ fn exec_hash_join(mut ctx bctx.Context, left_batches []columnar.Batch, ls &schem
 	}
 
 	out_batches, pmem := join_single_partition(mut ctx, left, right, cfg, out_schema,
-		sem, exec_cfg) or {
+		sem, exec_cfg, unsafe { &bool(nil) }) or {
 		if exec_cfg.spill_policy != .forbid_spill
 			&& errors.code_of(err) == err_memory_budget_exceeded {
 			errors.destroy_error(err)
@@ -1912,7 +1944,7 @@ pub fn hash_join_batches(mut ctx bctx.Context, left &columnar.Batch, right &colu
 		free_slot(out_schema)
 	}
 	nan_col := make_col_nan_policy(semantics.nan_policy)
-	build_mem := right.size_bytes() + u64(right.row_count()) * 16 + 64
+	build_mem := join_build_base_bytes(right)
 	if build_mem > exec_cfg.memory_budget_bytes {
 		if exec_cfg.spill_policy == .forbid_spill {
 			return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'join build side exceeds memory budget')
@@ -1930,7 +1962,7 @@ pub fn hash_join_batches(mut ctx bctx.Context, left &columnar.Batch, right &colu
 		return concat_batches_with_schema(sp_batches, out_schema, nan_col)
 	}
 	mut in_batches, _ := join_single_partition(mut ctx, left, right, cfg, out_schema,
-		semantics, exec_cfg) or {
+		semantics, exec_cfg, unsafe { &bool(nil) }) or {
 		if exec_cfg.spill_policy != .forbid_spill
 			&& errors.code_of(err) == err_memory_budget_exceeded {
 			errors.destroy_error(err)

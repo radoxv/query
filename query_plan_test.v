@@ -29,6 +29,75 @@ fn make_qp_schema_id_temp() !schema.Schema {
 	})
 }
 
+struct CheckedArithCase {
+	op   ExprOp
+	a    Scalar
+	b    Scalar
+	code int = err_overflow
+}
+
+fn test_checked_integer_arithmetic_rejects_width_and_sign_boundaries() ! {
+	mut s := make_qp_schema_id_temp()!
+	defer {
+		s.destroy()
+	}
+	mut bb := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:   1
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bb.destroy()
+	}
+	bb.append_i64(0, 0)!
+	bb.append_null(1)!
+	mut b := bb.finish()!
+	defer {
+		b.destroy()
+	}
+	cases := [
+		CheckedArithCase{ op: .op_add, a: scalar_i32(max_i32), b: scalar_i32(1) },
+		CheckedArithCase{ op: .op_sub, a: scalar_i32(min_i32), b: scalar_i32(1) },
+		CheckedArithCase{ op: .op_mul, a: scalar_i32(min_i32), b: scalar_i32(-1) },
+		CheckedArithCase{ op: .op_div, a: scalar_i32(min_i32), b: scalar_i32(-1) },
+		CheckedArithCase{ op: .op_div, a: scalar_i32(0), b: scalar_i32(0), code: err_division_by_zero },
+		CheckedArithCase{ op: .op_add, a: scalar_u64(max_u64), b: scalar_u64(1) },
+		CheckedArithCase{ op: .op_sub, a: scalar_u64(0), b: scalar_u64(1) },
+		CheckedArithCase{ op: .op_mul, a: scalar_u64(max_u64 / 2 + 1), b: scalar_u64(2) },
+		CheckedArithCase{ op: .op_div, a: scalar_u64(max_u64), b: scalar_u64(0), code: err_division_by_zero },
+		CheckedArithCase{ op: .op_add, a: scalar_i64(min_i64), b: scalar_i64(-1) },
+		CheckedArithCase{ op: .op_sub, a: scalar_i64(max_i64), b: scalar_i64(-1) },
+		CheckedArithCase{ op: .op_mul, a: scalar_i64(max_i64), b: scalar_i64(2) },
+		CheckedArithCase{ op: .op_mul, a: scalar_i64(3), b: scalar_i64(min_i64 / 3 - 1) },
+		CheckedArithCase{ op: .op_mul, a: scalar_i64(min_i64 / 3 - 1), b: scalar_i64(3) },
+		CheckedArithCase{ op: .op_mul, a: scalar_i64(min_i64 / 3), b: scalar_i64(-4) },
+		CheckedArithCase{ op: .op_div, a: scalar_i64(min_i64), b: scalar_i64(-1) },
+	]!
+	sem := PlanSemantics{ nan_policy: .ieee_754, overflow_policy: .checked_error }
+	for tc in cases {
+		mut eb := new_expr_builder(ExprBuilderConfig{ max_nodes: 3, max_depth: 2 })!
+		defer {
+			eb.destroy()
+		}
+		lhs := eb.lit(tc.a)!
+		rhs := eb.lit(tc.b)!
+		root := eb.push_bin(tc.op, lhs, rhs)!
+		mut expr := eb.build(root)!
+		defer {
+			expr.destroy()
+		}
+		if mut result := eval_expr(&expr, &b, sem) {
+			result.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == tc.code
+			errors.destroy_error(err)
+		}
+	}
+	assert checked_mul_i64(min_i64 / 2, 2)! == min_i64
+	assert checked_mul_i64(-max_i64, -1)! == max_i64
+	assert checked_div_u64(max_u64, 1)! == max_u64
+}
+
 fn make_qp_schema_abc() !schema.Schema {
 	fields := [
 		schema.FieldSpec{

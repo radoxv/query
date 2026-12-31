@@ -2012,7 +2012,7 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 
 	// Fast path (AC-53): direct-addressed array aggregation for single bounded integer keys.
 	// If direct-table overhead ever exhausts a tight budget, release the lease and fall back
-	// to HashMap so direct addressing never fails a query that HashMap can execute.
+	// to hashing so direct addressing never fails a query that hashing can execute.
 	if keys.len == 1 && (key_kinds[0] == .i32_t || key_kinds[0] == .i64_t || key_kinds[0] == .u64_t) {
 		probe := probe_direct_int_range(inputs, key_indices[0], key_kinds[0], direct_agg_max_span)!
 		if probe.ok {
@@ -2042,21 +2042,11 @@ fn exec_hash_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, in_schema 
 
 fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_rows_in u64, keys []string, key_indices []int, key_kinds []schema.FieldKind, aggs []AggSpec, agg_col_indices []int, agg_input_kinds []schema.FieldKind, out_schema &schema.Schema, sem PlanSemantics, exec_cfg ExecConfig, mut budget resources.Budget, mut mem_lease resources.Lease) !([]columnar.Batch, ExecStats) {
 	hb := hash.new_hash_builder(exec_cfg.hash_seed)
-	mut map_buckets := hash.new_hash_map[u64, int](hash.HashMapConfig{
-		initial_cap:  16
-		max_cap:      1 << 24
-		max_load_num: 3
-		max_load_den: 4
-		seed:         exec_cfg.hash_seed
-	}, hash.hash_u64_key, hash.eq_u64) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'hash map init failed')
-	}
-	defer {
-		map_buckets.destroy()
-	}
-
 	init_cap := if total_rows_in < 64 { int(total_rows_in) } else { 64 }
+	init_buckets := 8
+	mut buckets := []i32{len: init_buckets, init: -1}
+	mut mask := u64(buckets.len - 1)
+	mut group_hashes := []u64{len: init_buckets}
 	mut groups := []AggGroup{cap: init_cap}
 	defer {
 		for i in 0 .. groups.len {
@@ -2064,6 +2054,10 @@ fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_
 		}
 		if groups.cap > 0 {
 			unsafe { groups.free() }
+		}
+		unsafe {
+			buckets.free()
+			group_hashes.free()
 		}
 	}
 	mut key_buf := []u8{cap: 64}
@@ -2083,6 +2077,7 @@ fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_
 
 	mut non_str_mem := u64(0)
 	mut cur_str_mem := u64(0)
+	mut peak_mem := u64(0)
 
 	for bi in 0 .. inputs.len {
 		check_ctx_ready(&ctx)!
@@ -2100,34 +2095,54 @@ fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_
 			encode_group_key_views_row(key_views, r, sem.nan_policy, mut key_buf)!
 			h := hb.hash_bytes(key_buf)
 			mut gidx := -1
-			if head := map_buckets.get(h) {
-				mut cur := head
-				for cur >= 0 {
-					if groups[cur].key_bytes == key_buf {
-						gidx = cur
-						break
-					}
-					cur = groups[cur].next_idx
+			mut slot := int(h & mask)
+			mut cur := int(buckets[slot])
+			for cur >= 0 {
+				if group_hashes[cur] == h && groups[cur].key_bytes == key_buf {
+					gidx = cur
+					break
 				}
+				cur = groups[cur].next_idx
 			}
 			if gidx < 0 {
+				mut n_buckets := buckets.len
+				if groups.len * 4 >= n_buckets * 3 {
+					if n_buckets >= (1 << 24) {
+						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'group_by hash table full')
+					}
+					n_buckets *= 2
+				}
+				// Preserve the legacy 128-byte per-group budget estimate from the HashMap path.
 				est_cost := u64(128) + u64(key_buf.len) * 2 + u64(aggs.len) * 96
 				non_str_mem += est_cost
 				needed := non_str_mem + cur_str_mem
-				if needed > mem_lease.amount() {
-					mem_lease.close()
-					mem_lease = budget.acquire(needed) or {
-						errors.destroy_error(err)
-						return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'group_by exceeded memory budget')
-					}
+				if needed > peak_mem {
+					acquire_budget_chunked(mut budget, mut mem_lease, needed,
+						exec_cfg.memory_budget_bytes)!
+					peak_mem = needed
 				}
-				old_head := map_buckets.get(h) or { -1 }
-				new_idx := groups.len
-				grp := create_agg_group_from_views(key_views, r, aggs, agg_input_kinds,
-					sem, key_buf, old_head)!
-				if groups.len >= groups.cap {
-					new_cap := if groups.cap == 0 { 16 } else { groups.cap * 2 }
-					mut grown := []AggGroup{cap: new_cap}
+				if n_buckets != buckets.len {
+					mut grown := []i32{len: n_buckets, init: -1}
+					mut grown_hashes := []u64{len: n_buckets}
+					mask = u64(n_buckets - 1)
+					for gi in 0 .. groups.len {
+						dst := int(group_hashes[gi] & mask)
+						groups[gi].next_idx = int(grown[dst])
+						grown[dst] = i32(gi)
+					}
+					unsafe {
+						vmemcpy(grown_hashes.data, group_hashes.data,
+							groups.len * int(sizeof(u64)))
+						group_hashes.free()
+						buckets.free()
+						buckets = grown
+						group_hashes = grown_hashes
+					}
+					slot = int(h & mask)
+				}
+				if groups.len == groups.cap {
+					next_cap := groups.cap * 2
+					mut grown := []AggGroup{cap: next_cap}
 					for gi in 0 .. groups.len {
 						grown << groups[gi]
 					}
@@ -2136,11 +2151,12 @@ fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_
 						groups = grown
 					}
 				}
+				new_idx := groups.len
+				grp := create_agg_group_from_views(key_views, r, aggs, agg_input_kinds,
+					sem, key_buf, int(buckets[slot]))!
 				groups << grp
-				map_buckets.set(h, new_idx) or {
-					errors.destroy_error(err)
-					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'group_by hash map full')
-				}
+				group_hashes[new_idx] = h
+				buckets[slot] = i32(new_idx)
 				gidx = new_idx
 			}
 			before_s := agg_states_string_bytes(groups[gidx].states)
@@ -2150,18 +2166,18 @@ fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_
 			if after_s != before_s {
 				cur_str_mem = cur_str_mem - before_s + after_s
 				needed := non_str_mem + cur_str_mem
-				if needed > mem_lease.amount() {
-					mem_lease.close()
-					mem_lease = budget.acquire(needed) or {
+				if needed > peak_mem {
+					acquire_budget_chunked(mut budget, mut mem_lease, needed,
+						exec_cfg.memory_budget_bytes) or {
 						errors.destroy_error(err)
 						return errors.new_literal(err_memory_budget_exceeded, .limit_exceeded, 'group_by string exceeded memory budget')
 					}
+					peak_mem = needed
 				}
 			}
 		}
 	}
 
-	peak_mem := budget.used()
 	// Emit groups in bounded batches of exec_cfg.batch_size.
 	n_out := ceil_div_pos(groups.len, exec_cfg.batch_size)
 	mut out_batches := []columnar.Batch{cap: n_out}

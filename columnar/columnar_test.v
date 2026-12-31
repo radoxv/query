@@ -2035,6 +2035,116 @@ fn test_compact_mask_and_validity_word_on_sliced_batch() ! {
 	assert exp_nn.is_valid()
 }
 
+fn test_int_dictionary_collision_null_and_full_table_boundaries() ! {
+	cfg := DictConfig{ max_entries: 3, max_rows: 5, seed: hash.HashSeed{ k0: 1, k1: 2 } }
+	hb := hash.new_hash_builder(cfg.seed)
+	start := hb.hash_i64(0) & 7
+	mut collisions := [2]i64{}
+	mut found := 0
+	for candidate in 1 .. 128 {
+		if hb.hash_i64(i64(candidate)) & 7 == start {
+			collisions[found] = i64(candidate)
+			found++
+			if found == collisions.len {
+				break
+			}
+		}
+	}
+	assert found == collisions.len
+	mut input := new_column[i64](ColumnConfig{ max_rows: 5, nan_policy: .allow_nan, nullable: true })!
+	defer {
+		input.destroy()
+	}
+	input.append(0)!
+	input.append(collisions[0])!
+	input.append_null()!
+	input.append(collisions[1])!
+	input.append(collisions[0])!
+	view := input.as_view()!
+	mut dict := encode_i64_column(view, cfg)!
+	defer {
+		dict.destroy()
+	}
+	assert dict.dict_len() == 3 && dict.null_count() == 1
+	want_codes := [i32(0), 1, 0, 2, 1]!
+	want_values := [i64(0), collisions[0], 0, collisions[1], collisions[0]]!
+	for r, want in want_codes {
+		code, valid := dict.code_at(r)!
+		value, value_valid := dict.value_at(r)!
+		assert code == want && valid == (r != 2)
+		assert value == want_values[r] && value_valid == valid
+	}
+	if mut excess := encode_i64_column(view, DictConfig{ ...cfg, max_entries: 2 }) {
+		excess.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Force the defensive full-table path; public encoding sizes slots above the vocabulary bound.
+	mut vocab := new_column[i64](ColumnConfig{ max_rows: 3, nan_policy: .allow_nan })!
+	defer {
+		vocab.destroy()
+	}
+	mut codes := memory.aligned[i32](5, arrow_alignment)!
+	defer {
+		codes.destroy()
+	}
+	mut valid := memory.aligned[u8](1, arrow_alignment)!
+	defer {
+		valid.destroy()
+	}
+	mut buckets := memory.buffer[i32](2)!
+	defer {
+		buckets.destroy()
+	}
+	if _, _ := encode_i64_loop(view, cfg, mut vocab, mut codes, mut valid, mut buckets) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert vocab.len() == 2
+	v, ok := vocab.at(1)!
+	assert ok && v == collisions[0]
+}
+
+fn test_string_dictionary_exact_utf8_byte_capacity() ! {
+	mut input := new_string_column(ColumnConfig{
+		max_rows:       4
+		max_data_bytes: 3
+		nan_policy:     .allow_nan
+		nullable:       true
+	})!
+	defer {
+		input.destroy()
+	}
+	input.append('')!
+	input.append('界')!
+	input.append_null()!
+	input.append('')!
+	view := input.as_view()!
+	cfg := DictConfig{ max_entries: 2, max_rows: 4, max_dict_bytes: 3, seed: hash.HashSeed{ k0: 1, k1: 2 } }
+	mut dict := encode_string_column(view, cfg)!
+	defer {
+		dict.destroy()
+	}
+	assert dict.dict_len() == 2 && dict.null_count() == 1
+	empty, has_empty := dict.value_at(3)!
+	text, has_text := dict.value_at(1)!
+	_, has_null := dict.value_at(2)!
+	assert has_empty && empty.equals_str('')
+	assert has_text && text.equals_str('界')
+	assert !has_null
+	if mut excess := encode_string_column(view, DictConfig{ ...cfg, max_dict_bytes: 2 }) {
+		excess.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}
+
 fn test_ac56_dictionary_predicates_compact_remap_oracle() ! {
 	// 1) StringDictionary: NULL, empty string "", UTF-8 multibyte, duplicates, all 6 DictCmpOps, range, in-set (<=8 & >8), compact, remap, merge.
 	raw_vals := ['', 'alpha', 'beta', 'gamma', 'alpha', 'café', 'delta', 'beta', 'epsilon', 'zeta',

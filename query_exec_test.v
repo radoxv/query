@@ -571,6 +571,109 @@ fn test_hash_join_all_6_kinds_and_null_match() ! {
 	assert jb_null.row_count() == 5
 }
 
+fn test_hash_join_bucket_collisions_preserve_exact_duplicate_order() ! {
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'k', kind: .i64_t, requirement: .optional },
+		schema.FieldSpec{ id: 2, name: 'tag', kind: .string_t, requirement: .required },
+		schema.FieldSpec{ id: 3, name: 'id', kind: .i64_t, requirement: .required },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := schema.new_schema('colliding_keys', schema.SchemaVersion{ major: 1 }, fields,
+		schema.SchemaLimits{ max_fields: 4, max_name_bytes: 16 })!
+	defer {
+		s.destroy()
+	}
+	ecfg := qe_default_exec_cfg(3)
+	hb := hash.new_hash_builder(ecfg.hash_seed)
+	mut colliding := i64(1)
+	for colliding < 128 && (hb.hash_u64(u64(colliding)) & 7) != (hb.hash_u64(0) & 7) {
+		colliding++
+	}
+	assert colliding < 128
+	k := [i64(0), colliding, 0, 0, colliding, 0, 0]!
+	tags := ['a', 'a', 'a', 'aa', 'a', '', 'a']!
+	mut bb := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:         k.len
+		max_string_bytes: 32
+		nan_policy:       .allow_nan
+	})!
+	defer {
+		bb.destroy()
+	}
+	for r, key in k {
+		if r == 5 || r == 6 {
+			bb.append_null(0)!
+		} else {
+			bb.append_i64(0, key)!
+		}
+		bb.append_string(1, tags[r])!
+		bb.append_i64(2, i64(r))!
+	}
+	mut b := bb.finish()!
+	defer {
+		b.destroy()
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	sem := PlanSemantics{ nan_policy: .ieee_754, overflow_policy: .checked_error }
+	single := ['k']
+	composite := ['k', 'tag']
+	defer {
+		unsafe {
+			(&array(&single)).free()
+			(&array(&composite)).free()
+		}
+	}
+	for multi in 0 .. 2 {
+		on := if multi == 0 { single } else { composite }
+		cfg := JoinConfig{
+			kind:         .inner
+			on_left:      on
+			on_right:     on
+			null_match:   .null_equals_null
+			left_prefix:  'l_'
+			right_prefix: 'r_'
+		}
+		mut joined := hash_join_batches(mut ctx, &b, &b, cfg, sem, ecfg)!
+		defer {
+			joined.destroy()
+		}
+		lids := joined.column[i64]('l_id')!
+		rids := joined.column[i64]('r_id')!
+		mut idx := 0
+		for i, key in k {
+			for j, rk in k {
+				if key == rk && (i >= 5) == (j >= 5) && (multi == 0 || tags[i] == tags[j]) {
+					l, lv := lids.at(idx)!
+					r, rv := rids.at(idx)!
+					assert lv && rv && l == i64(i) && r == i64(j)
+					idx++
+				}
+			}
+		}
+		assert joined.row_count() == idx
+	}
+	// Fit the fixed build storage but not the first encoded key.
+	if mut rejected := hash_join_batches(mut ctx, &b, &b, JoinConfig{
+		kind:         .inner
+		on_left:      composite
+		on_right:     composite
+		null_match:   .null_equals_null
+		left_prefix:  'l_'
+		right_prefix: 'r_'
+	}, sem, ExecConfig{ ...ecfg, memory_budget_bytes: join_build_base_bytes(&b) + 1 }) {
+		rejected.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_memory_budget_exceeded
+		errors.destroy_error(err)
+	}
+}
+
 fn test_spill_codec_dir_corrupt_trailing_and_cleanup() ! {
 	spill_dir := '.build/test_spill_unit_${os.getpid()}'
 	defer {
@@ -1125,7 +1228,7 @@ fn test_regression_400_string_groups_small_batch_size() ! {
 	}
 	n := 400
 	mut bb := columnar.new_batch_builder(&s, columnar.BatchConfig{
-		max_rows:         n
+		max_rows:         2 * n
 		max_string_bytes: 8192
 		nan_policy:       .allow_nan
 	})!
@@ -1133,13 +1236,14 @@ fn test_regression_400_string_groups_small_batch_size() ! {
 		bb.destroy()
 	}
 	mut grp_buf := [u8(`g`), `r`, `p`, `_`, `0`, `0`, `0`]!
-	for i in 0 .. n {
+	for row in 0 .. 2 * n {
+		i := n - 1 - row % n
 		grp_buf[4] = u8(`0` + (i / 100) % 10)
 		grp_buf[5] = u8(`0` + (i / 10) % 10)
 		grp_buf[6] = u8(`0` + i % 10)
 		gs := unsafe { tos(&grp_buf[0], 7) }
 		bb.append_string(0, gs)!
-		bb.append_i64(1, i64(i))!
+		bb.append_i64(1, i64(if row < n { i } else { 2 * i + 1 }))!
 	}
 	mut b := bb.finish()!
 	defer {
@@ -1172,6 +1276,8 @@ fn test_regression_400_string_groups_small_batch_size() ! {
 	defer {
 		cur.destroy()
 	}
+	// Report the logical peak, not the larger amount reserved by chunked leases.
+	assert cur.stats().peak_memory_bytes == 99200
 	mut cnt := 0
 	for {
 		mut chunk, ok := cur.next(mut ctx)!
@@ -1179,6 +1285,9 @@ fn test_regression_400_string_groups_small_batch_size() ! {
 			break
 		}
 		assert chunk.row_count() == 1
+		i := n - 1 - cnt
+		sum, valid := chunk.column[i64]('sv')!.at(0)!
+		assert valid && sum == i64(3 * i + 1)
 		cnt++
 		chunk.destroy()
 	}
@@ -2676,6 +2785,159 @@ fn qe_assert_ac50_expr_matches_scalar(ep &Expr, b &columnar.Batch, proj []string
 	}
 }
 
+fn test_filter_vector_typed_comparisons_across_nullable_words() ! {
+	fields := [
+		schema.FieldSpec{ id: 1, name: 'id', kind: .i64_t, requirement: .required },
+		schema.FieldSpec{ id: 2, name: 'ia', kind: .i32_t, requirement: .optional },
+		schema.FieldSpec{ id: 3, name: 'ib', kind: .i32_t, requirement: .optional },
+		schema.FieldSpec{ id: 4, name: 'ua', kind: .u64_t, requirement: .optional },
+		schema.FieldSpec{ id: 5, name: 'ub', kind: .u64_t, requirement: .optional },
+		schema.FieldSpec{ id: 6, name: 'f', kind: .f32_t, requirement: .optional },
+		schema.FieldSpec{ id: 7, name: 'active', kind: .bool_t, requirement: .required },
+		schema.FieldSpec{ id: 8, name: 'other', kind: .bool_t, requirement: .optional },
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	mut s := schema.new_schema('typed_vec', schema.SchemaVersion{ major: 1 }, fields,
+		schema.SchemaLimits{ max_fields: 8, max_name_bytes: 16 })!
+	defer {
+		s.destroy()
+	}
+	mut bb := columnar.new_batch_builder(&s, columnar.BatchConfig{
+		max_rows:   73
+		nan_policy: .allow_nan
+	})!
+	defer {
+		bb.destroy()
+	}
+	for r in 0 .. 73 {
+		bb.append_i64(0, i64(r))!
+		if r % 7 == 0 {
+			bb.append_null(1)!
+			bb.append_null(3)!
+		} else {
+			bb.append_i32(1, if r % 3 == 0 { min_i32 } else { i32(r % 5 - 2) })!
+			bb.append_u64(3, if r % 3 == 0 { max_u64 } else { u64(r % 5) })!
+		}
+		if r % 11 == 0 {
+			bb.append_null(2)!
+			bb.append_null(4)!
+			bb.append_null(7)!
+		} else {
+			bb.append_i32(2, i32(r % 3 - 1))!
+			bb.append_u64(4, u64(r % 3))!
+			bb.append_bool(7, r % 2 == 0)!
+		}
+		match r {
+			3 { bb.append_f32(5, f32(math.nan()))! }
+			67 { bb.append_f32(5, f32(math.inf(1)))! }
+			else {
+				if r % 7 == 0 {
+					bb.append_null(5)!
+				} else {
+					bb.append_f32(5, f32(r % 5 - 2))!
+				}
+			}
+		}
+		bb.append_bool(6, r > 3 && r < 67)!
+	}
+	mut full := bb.finish()!
+	defer {
+		full.destroy()
+	}
+	mut b := full.slice(3, 70)!
+	defer {
+		b.destroy()
+	}
+	proj := ['id']
+	defer {
+		unsafe { (&array(&proj)).free() }
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut eb := new_expr_builder(ExprBuilderConfig{ max_nodes: 80, max_depth: 8 })!
+	defer {
+		eb.destroy()
+	}
+	ia := eb.col('ia')!
+	ib := eb.col('ib')!
+	ua := eb.col('ua')!
+	ub := eb.col('ub')!
+	f := eb.col('f')!
+	active := eb.col('active')!
+	other := eb.col('other')!
+	i0 := eb.lit_i32(0)!
+	u2 := eb.lit_u64(2)!
+	f0 := eb.lit_f32(0)!
+	fnan := eb.lit_f32(f32(math.nan()))!
+	null := eb.lit_null()!
+	ieee := PlanSemantics{ nan_policy: .ieee_754, overflow_policy: .checked_error }
+	total := PlanSemantics{ ...ieee, nan_policy: .total_order_nan_greatest }
+	reject := PlanSemantics{ ...ieee, nan_policy: .reject_nan }
+	ops := [ExprOp.op_eq, .op_ne, .op_lt, .op_le, .op_gt, .op_ge]!
+	left := [ia, u2, ia, ua, f]!
+	right := [i0, ua, ib, ub, f0]!
+	for op in ops {
+		for i, lhs in left {
+			root := eb.push_bin(op, lhs, right[i])!
+			mut expr := eb.build(root)!
+			defer {
+				expr.destroy()
+			}
+			qe_assert_ac50_expr_matches_scalar(&expr, &b, proj, ieee, mut ctx)!
+			if i == 4 {
+				qe_assert_ac50_expr_matches_scalar(&expr, &b, proj, total, mut ctx)!
+			}
+		}
+	}
+	extra := [eb.eq(active, other)!, eb.ne(active, other)!, eb.eq(ia, null)!, eb.is_null(ua)!,
+		eb.is_not_null(f)!]!
+	for root in extra {
+		mut expr := eb.build(root)!
+		defer {
+			expr.destroy()
+		}
+		qe_assert_ac50_expr_matches_scalar(&expr, &b, proj, ieee, mut ctx)!
+	}
+	cmp := eb.ge(f, f0)!
+	guarded := eb.and(active, cmp)!
+	mut safe := eb.build(guarded)!
+	defer {
+		safe.destroy()
+	}
+	qe_assert_ac50_expr_matches_scalar(&safe, &b, proj, reject, mut ctx)!
+
+	mut bad_col := eb.build(cmp)!
+	defer {
+		bad_col.destroy()
+	}
+	bad_lit := eb.eq(f, fnan)!
+	mut bad_expr := eb.build(bad_lit)!
+	defer {
+		bad_expr.destroy()
+	}
+	qe_assert_filter_rejects_non_finite(&b, &bad_col, mut ctx)!
+	qe_assert_filter_rejects_non_finite(&b, &bad_expr, mut ctx)!
+}
+
+fn qe_assert_filter_rejects_non_finite(b &columnar.Batch, expr &Expr, mut ctx bctx.Context) ! {
+	mut p := scan_batch(b, qe_default_plan_cfg(.reject_nan))!
+	defer {
+		p.destroy()
+	}
+	p.filter(expr)!
+	if mut bad := p.collect(mut ctx, qe_default_exec_cfg(128)) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_non_finite
+		errors.destroy_error(err)
+	}
+}
+
 fn qe_assert_ac51_topn_parity_case(b_ptrs []&columnar.Batch, d1 SortDirection, n1 NullOrder, off int, cnt int, ecfg ExecConfig, mut ctx bctx.Context) ! {
 	skeys := [
 		SortKey{ column: 'k1', direction: d1, nulls: n1 },
@@ -4127,10 +4389,10 @@ fn test_ac54_bloom_join_all_6_kinds_multiset_oracle() ! {
 						right_prefix: 'r_'
 					}
 					mut out_s := derive_join_output_schema(&s, &s, jcfg)!
-					mut b_on, _ := join_single_partition_opts(mut ctx, &lb, &rb, jcfg,
-						&out_s, sem, ecfg, true)!
-					mut b_off, _ := join_single_partition_opts(mut ctx, &lb, &rb, jcfg,
-						&out_s, sem, ecfg, false)!
+					mut b_on, _ := join_single_partition_impl(mut ctx, &lb, &rb, jcfg,
+						&out_s, sem, ecfg, true, unsafe { &bool(nil) }, unsafe { &bool(nil) })!
+					mut b_off, _ := join_single_partition_impl(mut ctx, &lb, &rb, jcfg,
+						&out_s, sem, ecfg, false, unsafe { &bool(nil) }, unsafe { &bool(nil) })!
 					mut c_on := concat_batches_with_schema(b_on, &out_s, .allow_nan)!
 					mut c_off := concat_batches_with_schema(b_off, &out_s, .allow_nan)!
 					qe_assert_same_row_multiset(&c_on, &c_off)!

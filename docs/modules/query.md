@@ -176,7 +176,7 @@ Zero value `Scalar{}` has `ScalarKind.unset` and fails closed (`err_invalid_expr
     (computed overflow-safely across `min_i64..max_i64`) automatically use
     direct-addressed `[]i32` indexing + flat `[]AggState` storage + dedicated
     `NULL` slot accounted in `base.resources.Budget`, falling back seamlessly
-    to SipHash-2-4 `HashMap` on sparse domains or tight budgets.
+    to flat SipHash-2-4 buckets on sparse domains or tight budgets. Bucket growth reuses stored hashes and preserves first-seen group order.
   - `AggState`: `new_agg_state`, `update_i64`, `update_u64`, `update_f64`,
     `update_bool`, `update_string`, `update_null`, `merge(&other)`, `finalize()`,
     `count()`, `is_valid()`, `destroy()`.
@@ -184,7 +184,7 @@ Zero value `Scalar{}` has `ScalarKind.unset` and fails closed (`err_invalid_expr
     checked at `finalize()`, making `merge` exact and associative even around
     `max_i64`. `AVG` and `VARIANCE_*` delegate to `kernels.stats.Moments`
     (singleton `variance_sample == NULL`, `variance_pop == 0.0`).
-- **Hash join (`join.v`):** `hash_join_batches(mut ctx, &left, &right, cfg, semantics, exec_cfg) !columnar.Batch` supports all 6 `JoinKind`s and both `NullMatchPolicy` modes with SipHash-2-4, an L2-compact register-blocked probe-side Bloom filter with adaptive selectivity auto-disable (`> 45%` pass rate), and adaptive multi-pass radix spill partitioning (`4..64` partitions/pass, 2-pass histogram scatter, direct unmatched/empty handling, zero-copy probe chunking across all 6 `JoinKind`s, and bounded depth `<= 6` heavy-hitter termination failing closed with `err_memory_budget_exceeded`).
+- **Hash join (`join.v`):** `hash_join_batches(mut ctx, &left, &right, cfg, semantics, exec_cfg) !columnar.Batch` supports all 6 `JoinKind`s and both `NullMatchPolicy` modes with flat SipHash-2-4 buckets and a budgeted encoded-key arena for general keys. It uses an L2-compact register-blocked probe-side Bloom filter with adaptive selectivity auto-disable (`> 45%` pass rate) and adaptive multi-pass radix spill partitioning (`4..64` partitions/pass, 2-pass histogram scatter, direct unmatched/empty handling, zero-copy probe chunking across all 6 `JoinKind`s, and bounded depth `<= 6` heavy-hitter termination failing closed with `err_memory_budget_exceeded`).
 - **Spill (`spill.v`):** `new_spill_store(policy, dir, max_bytes) !SpillStore`, `SpillStore.close() !` (retains failed paths for retry and returns `err_io_failed` on unlink failure), `SpillStore.destroy()` (idempotent leak-free final teardown), `encode_batch_frame`, `decode_batch_frame` (verifies CRC32C, exact full-frame consumption, and inner bounds before allocating).
 - **`flow` bridge (`flow_bridge.v`):**
   - `new_channel_batch_source(ch &flow.Channel[columnar.Batch]) !ChannelBatchSource` (clones handle into address-stable heap state; `as_source_ref() !flow.SourceRef[columnar.Batch]`, `destroy()`).
