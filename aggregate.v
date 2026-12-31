@@ -2112,7 +2112,7 @@ fn exec_hash_map_aggregate(mut ctx bctx.Context, inputs []columnar.Batch, total_
 					}
 					n_buckets *= 2
 				}
-				// Bucket heads and saved hashes fit in the existing 128-byte per-group allowance.
+				// Preserve the legacy 128-byte per-group budget estimate from the HashMap path.
 				est_cost := u64(128) + u64(key_buf.len) * 2 + u64(aggs.len) * 96
 				non_str_mem += est_cost
 				needed := non_str_mem + cur_str_mem

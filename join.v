@@ -882,7 +882,8 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 			if use_bloom_build {
 				bf.add(h)
 			}
-			slot := int(h & mask)
+			// Radix scatter consumes the low bits; use disjoint bits within a partition.
+			slot := int((h >> 32) & mask)
 			r_next[rr] = buckets[slot]
 			buckets[slot] = i32(rr)
 		}
@@ -925,7 +926,7 @@ fn join_single_partition_impl(mut ctx bctx.Context, left &columnar.Batch, right 
 					}
 				}
 				if probe_map {
-					head := int(buckets[int(h & mask)])
+					head := int(buckets[int((h >> 32) & mask)])
 					if head >= 0 {
 						mut cur := head
 						mut stop_probe := false
