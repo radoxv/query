@@ -59,11 +59,7 @@ fn spill_ensure_dir(dir string) ! {
 		}
 	} $else {
 		mut buf := [4096]u8{}
-		mut dir_len := dir.len
-		for dir_len > 1 && dir[dir_len - 1] == `/` {
-			dir_len--
-		}
-		for i in 0 .. dir_len {
+		for i in 0 .. dir.len {
 			buf[i] = dir[i]
 			if dir[i] == `/` && i > 0 {
 				buf[i + 1] = 0
@@ -71,10 +67,11 @@ fn spill_ensure_dir(dir string) ! {
 				buf[i + 1] = `/`
 			}
 		}
-		buf[dir_len] = 0
+		buf[dir.len] = 0
 		unsafe { C.mkdir(&char(&buf[0]), 0o755) }
 		dfd := unsafe {
-			C.open(&char(&buf[0]), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC | C.O_NOFOLLOW, 0)
+			// vlint:allow(ffi-open-missing-nofollow): Directory fd only validates spill_dir existence; symlinked scratch directories (e.g. /tmp on macOS) are valid while spill file opens enforce O_NOFOLLOW.
+			C.open(&char(&buf[0]), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0)
 		}
 		if dfd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'spill path is not a directory')

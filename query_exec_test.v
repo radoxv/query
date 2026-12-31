@@ -2352,7 +2352,7 @@ fn test_regression_rev_adv_spill_large_open_fail_nul_dir_and_cap() ! {
 	assert kept == 'keep-me'
 }
 
-fn test_spill_posix_open_rejects_final_symlinks() ! {
+fn test_spill_posix_allows_directory_symlinks_but_rejects_file_symlinks() ! {
 	$if !windows {
 		root := '.build/test_spill_symlinks_${os.getpid()}'
 		link := '${root}/link'
@@ -2368,23 +2368,26 @@ fn test_spill_posix_open_rejects_final_symlinks() ! {
 		}
 		assert unsafe { C.mkdir(&char(root.str), 0o700) } == 0
 		os.symlink('.', link)!
-		if _ := spill_ensure_dir(trailing) {
-			assert false
-		} else {
-			assert errors.code_of(err) == err_io_failed
-			errors.destroy_error(err)
+		spill_ensure_dir(link)!
+		mut store := new_spill_store(.spill_to_dir, trailing, 1024)!
+		defer {
+			store.destroy()
 		}
-		os.rm(link)!
-		os.symlink('target', link)!
-		assert spill_write_file_exclusive(link, []) == -2
+		file_link := '${trailing}file_link'
 		target := '${root}/target'
 		defer {
+			_ = spill_unlink_path(file_link)
 			_ = spill_unlink_path(target)
-			unsafe { target.free() }
+			unsafe {
+				target.free()
+				file_link.free()
+			}
 		}
+		os.symlink('target', file_link)!
+		assert spill_write_file_exclusive(file_link, []) == -2
 		assert !os.exists(target)
 		os.write_file(target, 'spill')!
-		if raw := spill_read_file_bounded(link, 32) {
+		if raw := spill_read_file_bounded(file_link, 32) {
 			unsafe { raw.free() }
 			assert false
 		} else {
