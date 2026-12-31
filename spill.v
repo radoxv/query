@@ -59,7 +59,11 @@ fn spill_ensure_dir(dir string) ! {
 		}
 	} $else {
 		mut buf := [4096]u8{}
-		for i in 0 .. dir.len {
+		mut dir_len := dir.len
+		for dir_len > 1 && dir[dir_len - 1] == `/` {
+			dir_len--
+		}
+		for i in 0 .. dir_len {
 			buf[i] = dir[i]
 			if dir[i] == `/` && i > 0 {
 				buf[i + 1] = 0
@@ -67,9 +71,11 @@ fn spill_ensure_dir(dir string) ! {
 				buf[i + 1] = `/`
 			}
 		}
-		buf[dir.len] = 0
+		buf[dir_len] = 0
 		unsafe { C.mkdir(&char(&buf[0]), 0o755) }
-		dfd := unsafe { C.open(&char(&buf[0]), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC, 0) }
+		dfd := unsafe {
+			C.open(&char(&buf[0]), C.O_RDONLY | C.O_DIRECTORY | C.O_CLOEXEC | C.O_NOFOLLOW, 0)
+		}
 		if dfd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'spill path is not a directory')
 		}
@@ -148,7 +154,8 @@ fn spill_write_file_exclusive(path string, data []u8) int {
 		}
 		buf[path.len] = 0
 		fd := unsafe {
-			C.open(&char(&buf[0]), C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_CLOEXEC, 0o600)
+			C.open(&char(&buf[0]), C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_CLOEXEC | C.O_NOFOLLOW,
+				0o600)
 		}
 		if fd < 0 {
 			return -2
@@ -196,7 +203,7 @@ fn spill_read_file_bounded(path string, max_bytes u64) ![]u8 {
 			pbuf[i] = path[i]
 		}
 		pbuf[path.len] = 0
-		fd := unsafe { C.open(&char(&pbuf[0]), C.O_RDONLY | C.O_CLOEXEC, 0) }
+		fd := unsafe { C.open(&char(&pbuf[0]), C.O_RDONLY | C.O_CLOEXEC | C.O_NOFOLLOW, 0) }
 		if fd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to read spill file')
 		}
