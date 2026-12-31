@@ -4,6 +4,8 @@ All notable changes to `radoxv/query` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.2
+
 - Allow symlinked POSIX spill directories while continuing to reject final-component symlinks on spill file reads and writes.
 - Update vlint, DRIFT, and shared workflows.
 
