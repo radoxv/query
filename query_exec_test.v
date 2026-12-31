@@ -2352,6 +2352,48 @@ fn test_regression_rev_adv_spill_large_open_fail_nul_dir_and_cap() ! {
 	assert kept == 'keep-me'
 }
 
+fn test_spill_posix_open_rejects_final_symlinks() ! {
+	$if !windows {
+		root := '.build/test_spill_symlinks_${os.getpid()}'
+		link := '${root}/link'
+		trailing := '${link}/'
+		defer {
+			_ = spill_unlink_path(link)
+			_ = spill_unlink_path(root)
+			unsafe {
+				trailing.free()
+				link.free()
+				root.free()
+			}
+		}
+		assert unsafe { C.mkdir(&char(root.str), 0o700) } == 0
+		os.symlink('.', link)!
+		if _ := spill_ensure_dir(trailing) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+		os.rm(link)!
+		os.symlink('target', link)!
+		assert spill_write_file_exclusive(link, []) == -2
+		target := '${root}/target'
+		defer {
+			_ = spill_unlink_path(target)
+			unsafe { target.free() }
+		}
+		assert !os.exists(target)
+		os.write_file(target, 'spill')!
+		if raw := spill_read_file_bounded(link, 32) {
+			unsafe { raw.free() }
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+	}
+}
+
 fn test_regression_rev_adv_long_keys_double_opt_avg_max_batch_and_plan_join_spill() ! {
 	mut ctx := bctx.background()
 	defer {
